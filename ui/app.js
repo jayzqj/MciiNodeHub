@@ -123,9 +123,14 @@ function saveProxyDelay(name, delay) {
 }
 
 const MIRROR_META = {
+  'mcii-cdn': { name: 'MCII 官方 CDN', domain: '高速直连镜像' },
+  'hk-gh-proxy': { name: 'GH-Proxy 香港源', domain: 'hk.gh-proxy.org' },
+  ghfile: { name: 'GHFile 加速源', domain: 'ghfile.geekertao.top' },
+  'wget-la': { name: 'Wget.la 加速源', domain: 'wget.la' },
+  'gh-proxy-org': { name: 'GH-Proxy 主站源', domain: 'gh-proxy.org' },
+  'gh-proxy': { name: 'GH-Proxy 备用源', domain: 'gh-proxy.com' },
   official: { name: 'GitHub 官方源', domain: 'github.com' },
-  ghfast: { name: 'GHFast 加速源', domain: 'ghfast.top' },
-  'gh-proxy': { name: 'GH-Proxy 加速源', domain: 'gh-proxy.com' }
+  ghfast: { name: 'GHFast 加速源', domain: 'ghfast.top' }
 };
 const INSTALL_PHASE_LABELS = {
   connecting: '正在连接下载源…',
@@ -175,6 +180,8 @@ const state = {
   discoverScrollTop: 0,
   lastOpenedId: null,
   pullCache: new Map(), // sourceId -> { version, etag, nodes, fetchedAt }
+  catalogCache: new Map(), // filter+page key -> { at, data }
+  detailsCache: new Map(), // sourceId:version:page:countries -> { at, snapshot }
   tabFetchedAt: {},
   editSource: null,
   settings: {
@@ -1122,7 +1129,7 @@ function setProgressUI(prefix, completed, total) {
 const engineModal = $('engine-modal');
 let unlistenInstallProgress = null;
 
-const ENGINE_MIRROR_IDS = ['official', 'ghfast', 'gh-proxy'];
+const ENGINE_MIRROR_IDS = ['hk-gh-proxy', 'ghfile', 'wget-la', 'gh-proxy-org', 'gh-proxy', 'official'];
 let unlistenEngineMirrorProbe = null;
 
 function mirrorSortRank(m) {
@@ -1134,7 +1141,8 @@ function mirrorSortRank(m) {
 function renderMirrorList() {
   const list = $('engine-mirrors-list');
   list.replaceChildren();
-  const items = ENGINE_MIRROR_IDS.map(id => {
+  const allMirrorIds = [...new Set([...state.engineMirrors.map(m => m.id), ...ENGINE_MIRROR_IDS])];
+  const items = allMirrorIds.map(id => {
     const found = state.engineMirrors.find(m => m.id === id);
     return found || { id, firstByteMs: null, elapsedMs: null, probing: state.engineMirrorsProbing };
   });
@@ -1146,7 +1154,7 @@ function renderMirrorList() {
     return String(ra[2]).localeCompare(String(rb[2]));
   });
   const bestAvailable = sorted.find(m => !m.probing && m.firstByteMs !== null && m.firstByteMs !== undefined)?.id || null;
-  if (!state.selectedMirror || !ENGINE_MIRROR_IDS.includes(state.selectedMirror)) {
+  if (!state.selectedMirror || !allMirrorIds.includes(state.selectedMirror)) {
     state.selectedMirror = bestAvailable || sorted[0]?.id || 'official';
   }
 
@@ -1374,6 +1382,8 @@ function resetWorkspace() {
   state.discoverTotalPages = 1;
   state.lastOpenedId = null;
   state.pullCache.clear();
+  state.catalogCache.clear();
+  state.detailsCache.clear();
   state.tabFetchedAt = {};
   state.editSource = null;
 
@@ -1811,8 +1821,9 @@ function createFavoriteButton(providerId, initialFav, onChanged) {
     try {
       const res = await api.providerFavorite(String(providerId), next);
       apply(res.favorite);
+      invalidateCatalogCaches();
       onChanged?.(res.favorite);
-      if (state.discoverFilters.favorites && !res.favorite) await catalog(false);
+      if (state.discoverFilters.favorites && !res.favorite) await catalog(1, { force: true });
     } catch (error) {
       message(error.message, true);
     } finally {
@@ -2070,20 +2081,63 @@ if (filterExclusiveBtn) {
   };
 }
 
-async function catalog(pageOrReset = 1) {
-  const target = $('cards');
-  const pageNum = typeof pageOrReset === 'number' && pageOrReset >= 1 ? Math.floor(pageOrReset) : 1;
-  if (!state.cards.length) target.replaceChildren(element('p', '正在加载订阅列表…', 'empty'));
-  const f = state.discoverFilters;
-  const pageData = await api.catalog(false, null, {
-    countries: f.countries,
-    provider: f.provider,
-    favorites: f.favorites,
-    exclusive: f.exclusive,
-    sort: f.sort,
-    q: f.query?.trim() || '',
-    page: pageNum
-  });
+function putBoundedCache(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function invalidateCatalogCaches(sourceId = null) {
+  state.catalogCache.clear();
+  state.tabFetchedAt.discover = 0;
+  if (sourceId === '*') {
+    state.detailsCache.clear();
+    state.pullCache.clear();
+  } else if (sourceId) {
+    state.pullCache.delete(sourceId);
+    const prefix = `${sourceId}:`;
+    for (const k of [...state.detailsCache.keys()]) {
+      if (k.startsWith(prefix)) state.detailsCache.delete(k);
+    }
+  }
+}
+
+function catalogCacheKey(filters, pageNum) {
+  return JSON.stringify([
+    [...(filters.countries || [])].sort(),
+    filters.provider || '',
+    Boolean(filters.favorites),
+    Boolean(filters.exclusive),
+    filters.sort || 'availability',
+    (filters.q || '').trim().toLowerCase(),
+    pageNum
+  ]);
+}
+
+function detailsCacheKey(sourceId, version, page, countries = []) {
+  const cKey = [...(countries || [])].map(c => String(c).toUpperCase()).sort().join(',') || 'all';
+  return `${sourceId}:${version}:${page}:${cKey}`;
+}
+
+function mergeDetailSnapshotNodes(source, snapshot) {
+  if (!(source.nodeMap instanceof Map)) {
+    source.nodeMap = new Map((source.nodes || []).filter(n => n?.id && n?.config).map(n => [n.id, n]));
+  }
+  for (const sample of snapshot?.nodes || []) {
+    if (sample?.id && sample?.config) {
+      source.nodeMap.set(sample.id, { id: sample.id, config: sample.config });
+    }
+  }
+  source.nodes = [...source.nodeMap.values()];
+}
+
+let activeCatalogKey = '';
+
+function applyCatalogPageData(pageData, pageNum) {
   state.cards = pageData.items || [];
   state.next = pageData.next ?? null;
   state.discoverPage = pageData.page || pageNum;
@@ -2091,6 +2145,47 @@ async function catalog(pageOrReset = 1) {
   state.discoverTotalPages = pageData.totalPages || Math.max(1, Math.ceil(state.discoverTotal / 24));
   state.tabFetchedAt.discover = Date.now();
   drawCards();
+}
+
+async function catalog(pageOrReset = 1, { force = false } = {}) {
+  const target = $('cards');
+  const pageNum = typeof pageOrReset === 'number' && pageOrReset >= 1 ? Math.floor(pageOrReset) : 1;
+  const f = state.discoverFilters;
+  const queryFilters = {
+    countries: f.countries,
+    provider: f.provider,
+    favorites: f.favorites,
+    exclusive: f.exclusive,
+    sort: f.sort,
+    q: f.query?.trim() || '',
+    page: pageNum
+  };
+  const key = catalogCacheKey(queryFilters, pageNum);
+  activeCatalogKey = key;
+
+  if (force) state.catalogCache.clear();
+  const cached = !force ? state.catalogCache.get(key) : null;
+  const age = cached ? (Date.now() - cached.at) : Infinity;
+  if (cached && age < 45000) {
+    applyCatalogPageData(cached.data, pageNum);
+    if (age >= 15000) {
+      void api.catalog(false, null, queryFilters).then(fresh => {
+        putBoundedCache(state.catalogCache, key, { at: Date.now(), data: fresh }, 30);
+        if (activeCatalogKey === key && state.tab === 'discover') {
+          if (JSON.stringify(fresh.items) !== JSON.stringify(cached.data.items) || fresh.total !== cached.data.total) {
+            applyCatalogPageData(fresh, pageNum);
+          }
+        }
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (!state.cards.length) target.replaceChildren(element('p', '正在加载订阅列表…', 'empty'));
+  const pageData = await api.catalog(false, null, queryFilters);
+  putBoundedCache(state.catalogCache, key, { at: Date.now(), data: pageData }, 30);
+  if (activeCatalogKey !== key) return;
+  applyCatalogPageData(pageData, pageNum);
 }
 
 
@@ -2294,11 +2389,31 @@ async function openDetails(item) {
   const seq = ++state.detailSeq;
   const existingCompose = state.compose.sources.get(item.id);
   state.detailPicked = new Set(existingCompose ? existingCompose.selectedEntries.map(e => e.id).filter(Boolean) : []);
-  // Switch view immediately with skeleton so navigation feels instant (0ms)
+  // Switch view immediately; seed nodeMap from any cached pull entries so edits/picks never lose data
   const cachedPull = state.pullCache.get(item.id);
-  const hasFreshPull = Boolean(cachedPull && cachedPull.version === item.version && Array.isArray(cachedPull.nodes));
+  const seedNodes = (cachedPull && cachedPull.version === item.version && Array.isArray(cachedPull.nodes))
+    ? cachedPull.nodes
+    : [];
+  const source = {
+    ...item,
+    nodeMap: new Map(seedNodes.filter(n => n?.id && n?.config).map(n => [n.id, n])),
+    nodes: seedNodes,
+    fetchedAt: cachedPull?.fetchedAt ?? item.fetched_at,
+    version: item.version
+  };
+  const dKey = detailsCacheKey(item.id, item.version, 0, state.detailCountries);
+  const cachedDetail = state.detailsCache.get(dKey);
+  if (cachedDetail && (Date.now() - cachedDetail.at) < 90000) {
+    mergeDetailSnapshotNodes(source, cachedDetail.snapshot);
+    state.detail = { source, page: 0, snapshot: cachedDetail.snapshot };
+    await showTab('details');
+    drawDetailsHeader();
+    drawDetailsNodes();
+    return;
+  }
+
   state.detail = {
-    source: { ...item, nodes: hasFreshPull ? cachedPull.nodes : [], fetchedAt: cachedPull?.fetchedAt ?? item.fetched_at, version: item.version },
+    source,
     page: 0,
     snapshot: { ...item, filteredNodeCount: item.node_count ?? 0, nodes: [], regions: [] }
   };
@@ -2309,20 +2424,11 @@ async function openDetails(item) {
   $('details-pagination').replaceChildren();
 
   try {
-    const [packet, snapshot] = await Promise.all([
-      hasFreshPull ? Promise.resolve(cachedPull) : api.pull(item.id, cachedPull?.etag ?? null, false),
-      api.details(item.id, item.version, 0, state.detailCountries)
-    ]);
+    const snapshot = await api.details(item.id, item.version, 0, state.detailCountries);
     if (seq !== state.detailSeq) return;
-    const nodes = packet?.nodes ?? cachedPull?.nodes ?? [];
-    if (!hasFreshPull && nodes.length) {
-      state.pullCache.set(item.id, { version: packet.version ?? item.version, etag: packet.etag ?? null, nodes, fetchedAt: packet.fetchedAt ?? item.fetched_at });
-      if (state.pullCache.size > 24) {
-        const oldestKey = state.pullCache.keys().next().value;
-        state.pullCache.delete(oldestKey);
-      }
-    }
-    const source = { ...item, ...packet, nodes, pulledAt: new Date().toISOString() };
+    putBoundedCache(state.detailsCache, dKey, { at: Date.now(), snapshot }, 40);
+    mergeDetailSnapshotNodes(source, snapshot);
+    source.pulledAt = new Date().toISOString();
     state.detail = { source, page: 0, snapshot };
     if (state.tab === 'details') {
       drawDetailsHeader();
@@ -2339,14 +2445,26 @@ async function openDetails(item) {
 async function loadDetailsPage(pageIndex) {
   if (!state.detail) return;
   const { source, snapshot: curSnap } = state.detail;
-  const totalCount = curSnap?.filteredNodeCount ?? source.nodes.length;
+  const totalCount = curSnap?.filteredNodeCount ?? source.node_count ?? source.nodes.length;
   const totalPages = Math.max(1, Math.ceil(totalCount / detailsPerPage));
   const clamped = Math.min(totalPages - 1, Math.max(0, pageIndex));
   const seq = ++state.detailSeq;
+  const dKey = detailsCacheKey(source.id, source.version, clamped, state.detailCountries);
+  const cachedDetail = state.detailsCache.get(dKey);
+  if (cachedDetail && (Date.now() - cachedDetail.at) < 90000) {
+    mergeDetailSnapshotNodes(source, cachedDetail.snapshot);
+    state.detail.page = clamped;
+    state.detail.snapshot = cachedDetail.snapshot;
+    drawDetailsNodes();
+    $('workspace').scrollTop = 0;
+    return;
+  }
   renderDetailsSkeleton();
   try {
     const snapshot = await api.details(source.id, source.version, clamped, state.detailCountries);
     if (seq !== state.detailSeq) return;
+    putBoundedCache(state.detailsCache, dKey, { at: Date.now(), snapshot }, 40);
+    mergeDetailSnapshotNodes(source, snapshot);
     state.detail.page = clamped;
     state.detail.snapshot = snapshot;
     drawDetailsNodes();
@@ -2444,6 +2562,7 @@ function drawDetailsHeader() {
       if (!state.favoriteIds) state.favoriteIds = new Set();
       if (res.favorite) state.favoriteIds.add(String(snapshot.owner_id));
       else state.favoriteIds.delete(String(snapshot.owner_id));
+      invalidateCatalogCaches();
       updateDetailFavoriteButton(res.favorite);
     } catch (error) { message(error.message, true); }
   };
@@ -2556,20 +2675,29 @@ function addPickedNodesToCompose(source, nodeIds) {
     message('单条订阅最多组合 30 个来源，请先精简工作台来源', true);
     return;
   }
-  const idSet = new Set(nodeIds);
-  const byId = new Map(state.detail?.snapshot.nodes.map(s => [s.id, s]) || []);
-  const selectedEntries = source.nodes
-    .filter(n => idSet.has(n.id))
-    .map(n => ({
-      originalId: n.id,
-      id: n.id,
-      name: n.config.name,
-      protocol: n.config.type,
-      country: byId.get(n.id)?.exitRegion?.country || null,
-      status: 'available',
-      via: 'id',
-      config: n.config
-    }));
+  const nodeMap = source.nodeMap instanceof Map
+    ? source.nodeMap
+    : new Map((source.nodes || []).map(n => [n.id, n]));
+  const existingMap = new Map((state.compose.sources.get(source.id)?.selectedEntries || []).map(e => [e.id, e]));
+  const byId = new Map((state.detail?.snapshot?.nodes || []).map(s => [s.id, s]));
+  const selectedEntries = [];
+  for (const nid of new Set(nodeIds)) {
+    const n = nodeMap.get(nid);
+    if (n?.config) {
+      selectedEntries.push({
+        originalId: n.id,
+        id: n.id,
+        name: n.config.name,
+        protocol: n.config.type,
+        country: byId.get(n.id)?.exitRegion?.country || existingMap.get(nid)?.country || null,
+        status: 'available',
+        via: 'id',
+        config: n.config
+      });
+    } else if (existingMap.has(nid)) {
+      selectedEntries.push(existingMap.get(nid));
+    }
+  }
 
   state.compose.sources.set(source.id, {
     id: source.id,
@@ -2622,11 +2750,13 @@ function drawDetailsNodes() {
   const grid = $('details-nodes');
   grid.replaceChildren();
 
-  const sourceNodeById = new Map(source.nodes.map(node => [node.id, node]));
+  const sourceNodeById = source.nodeMap instanceof Map
+    ? source.nodeMap
+    : new Map((source.nodes || []).map(node => [node.id, node]));
   const byId = new Map((snapshot.nodes || []).map(sample => [sample.id, sample]));
-  const pageSlice = state.detailCountries.length
-    ? (snapshot.nodes || []).map(sample => sourceNodeById.get(sample.id)).filter(Boolean)
-    : source.nodes.slice(page * detailsPerPage, (page + 1) * detailsPerPage);
+  const pageSlice = (snapshot.nodes || [])
+    .map(sample => (sample?.config ? { id: sample.id, config: sample.config } : sourceNodeById.get(sample.id)))
+    .filter(Boolean);
   const q = state.detailFilter.trim().toLowerCase();
   const visible = q
     ? pageSlice.filter(node =>
@@ -2768,7 +2898,7 @@ function drawDetailsNodes() {
   }
   grid.append(frag);
 
-  const totalCount = snapshot.filteredNodeCount ?? source.nodes.length;
+  const totalCount = snapshot.filteredNodeCount ?? source.node_count ?? source.nodes.length;
   const totalPages = Math.max(1, Math.ceil(totalCount / detailsPerPage));
   pagination.renderPagination($('details-pagination'), {
     current: page + 1,
@@ -3121,6 +3251,11 @@ function enqueueReportTests(sources, results, onDone = null) {
         const job = reportQueue.shift();
         try {
           const outcome = await reportTests(job.sources, job.results);
+          if (outcome?.count > 0) {
+            for (const s of job.sources) {
+              if (s?.id) invalidateCatalogCaches(s.id);
+            }
+          }
           if (typeof job.onDone === 'function') await job.onDone(outcome);
         } catch (error) {
           console.debug('后台测速上报失败', errorMessage(error));
@@ -3872,6 +4007,9 @@ $('test-composition').onclick = () => void (async () => {
 
 $('save-form').onsubmit = event => {
   event.preventDefault();
+  const submitBtn = event.target.querySelector('button[type="submit"]');
+  const submitLabel = submitBtn?.querySelector('span:last-child');
+  const prevLabel = submitLabel?.textContent || '';
   void perform(async () => {
     const form = Object.fromEntries(new FormData(event.target));
     if (api.isWeb && !form.existing && state.subscriptions.filter(s => !s.isTourDemo).length >= 3) {
@@ -3884,26 +4022,48 @@ $('save-form').onsubmit = event => {
     const approxNodes = [...state.compose.sources.values()].reduce((sum, s) => sum + (s.follow ? Number(s.nodeCount || s.total || 0) : (s.selectedEntries?.length || 0)), 0);
     if (approxNodes > 2000) throw new Error(`单条订阅最多导出 2000 个节点（当前约 ${approxNodes} 个），请精简节点以避免客户端卡顿`);
     const profileId = Number($('save-profile').value || 0);
-    const result = await api.save(form.existing || null, {
-      title: form.title,
-      profileId,
-      sources
-    });
-    if (result?.id) {
-      state.subSelectionCache.delete(result.id);
-      state.subYamlCache.delete(result.id);
+    if (submitBtn) submitBtn.disabled = true;
+    if (submitLabel) submitLabel.textContent = '保存中…';
+    try {
+      const result = await api.save(form.existing || null, {
+        title: form.title,
+        profileId,
+        sources
+      });
+      if (result?.id) {
+        state.subSelectionCache.delete(result.id);
+        state.subYamlCache.delete(result.id);
+      }
+      if (form.existing) {
+        state.subSelectionCache.delete(form.existing);
+        state.subYamlCache.delete(form.existing);
+      }
+      const savedSub = {
+        ...result,
+        source_ids: Array.isArray(result?.source_ids) ? result.source_ids : sources.map(s => s.id),
+        source_versions: Array.isArray(result?.source_versions) ? result.source_versions : sources.map(s => s.version),
+        profile_id: result?.profile_id ?? profileId,
+        updated_at: result?.updated_at || new Date().toISOString()
+      };
+      if (savedSub.id) {
+        state.subscriptions = [savedSub, ...state.subscriptions.filter(s => s.id !== savedSub.id && !s.isTourDemo)];
+        state.activeSubscriptionId = savedSub.id;
+        try { localStorage.setItem('mcii:activeSubId', savedSub.id); } catch {}
+        state.tabFetchedAt.subscriptions = Date.now();
+        updateWebSubQuotaUi();
+      }
+      if (result?.url) void api.copy(result.url).catch(() => {});
+      state.compose.editingSubId = savedSub.id;
+      state.compose.editingSubTitle = savedSub.title;
+      state.compose.profileId = String(profileId);
+      state.compose.legacy = false;
+      await showTab('subscriptions');
+      message('订阅已保存，链接已复制');
+      void subscriptions().catch(() => {});
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+      if (submitLabel) submitLabel.textContent = prevLabel || '保存订阅';
     }
-    if (form.existing) {
-      state.subSelectionCache.delete(form.existing);
-      state.subYamlCache.delete(form.existing);
-    }
-    await api.copy(result.url);
-    state.compose.editingSubId = result.id;
-    state.compose.editingSubTitle = result.title;
-    state.compose.profileId = String(profileId);
-    state.compose.legacy = false;
-    await showTab('subscriptions');
-    message('订阅已保存，链接已复制');
   });
 };
 
@@ -4455,6 +4615,8 @@ async function submitPublishSource() {
       enabled: publishEnabledValue,
       isPrivate: publishPrivateValue
     });
+    invalidateCatalogCaches(form.existing);
+    state.tabFetchedAt.publish = 0;
     closePublishModal();
     await mine();
     message('来源信息已更新');
@@ -4470,6 +4632,8 @@ async function submitPublishSource() {
     incremental: Boolean(state.editSource) && !publishForceFullRetest,
     ...state.self
   });
+  invalidateCatalogCaches(form.existing || null);
+  state.tabFetchedAt.publish = 0;
   closePublishModal();
   await mine();
   message(form.existing ? '来源已更新并发布' : '来源已发布');
@@ -4639,6 +4803,7 @@ async function mine() {
     toggleBtn.onclick = () => perform(async () => {
       const nextState = !isEnabled;
       await api.patchSource(item.id, { enabled: nextState });
+      invalidateCatalogCaches(item.id);
       await mine();
       message(nextState ? '来源已重新上架' : '来源已下架并保留记录');
     });
@@ -4672,6 +4837,7 @@ async function mine() {
       resetDel();
       void perform(async () => {
         await api.unpublish(item.id);
+        invalidateCatalogCaches(item.id);
         await mine();
         message('来源已永久删除');
       });
@@ -5681,6 +5847,7 @@ function renderRuleEditor() {
       });
       state.ruleProfileCache.delete(String(profile.id));
       if (saved?.id !== undefined) state.ruleProfileCache.delete(String(saved.id));
+      state.tabFetchedAt.subscriptions = 0;
       await loadRulesView(saved.id);
       message('规则配方已保存');
     });
@@ -5697,6 +5864,7 @@ function renderRuleEditor() {
       if (!ok) return;
       await api.deleteRuleProfile(profile.id);
       state.ruleProfileCache.delete(String(profile.id));
+      state.tabFetchedAt.subscriptions = 0;
       await loadRulesView('0');
       message('私人规则已删除');
     });
@@ -8664,7 +8832,7 @@ $('logout').onclick = () => {
   toggleAccountMenu(false);
   void perform(async () => { await api.logout(); await setUser(null); });
 };
-$('reload').onclick = () => perform(() => catalog(state.discoverPage || 1));
+$('reload').onclick = () => perform(() => catalog(state.discoverPage || 1, { force: true }));
 $('import').onclick = () => perform(openMultiSourceImportModal);
 
 api.onProgress(({ mode, completed, total }) => {

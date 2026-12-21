@@ -557,7 +557,8 @@ async fn mcii_details(
     let mut url = Url::parse(&format!("http://localhost/api/sources/{safe_id}/details")).unwrap();
     url.query_pairs_mut()
         .append_pair("version", &version.to_string())
-        .append_pair("page", &page.to_string());
+        .append_pair("page", &page.to_string())
+        .append_pair("withNodes", "1");
     if let Some(list) = countries.filter(|v| !v.is_empty()) {
         url.query_pairs_mut().append_pair("countries", &list.join(","));
     }
@@ -1058,15 +1059,49 @@ async fn mcii_engine_status(state: State<'_, AppState>) -> Result<EngineInfo, St
     Ok(state.engine.info().await)
 }
 
+async fn resolve_mihomo_cdn_base(state: &AppState) -> Option<String> {
+    if let Some(cached) = state.mihomo_cdn_base.lock().await.clone() {
+        return Some(cached);
+    }
+    let endpoint = state.origin.join("/api/client/release").ok()?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.client.get(endpoint).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let payload = resp.json::<Value>().await.ok()?;
+    let raw = payload.get("mihomoBaseUrl").and_then(Value::as_str)?.trim();
+    let parsed = Url::parse(raw).ok()?;
+    let host = parsed.host_str().unwrap_or_default();
+    let allowed = (parsed.scheme() == "https"
+        || (parsed.scheme() == "http" && host == "127.0.0.1"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none();
+    if !allowed {
+        return None;
+    }
+    let normalized = parsed.as_str().trim_end_matches('/').to_string();
+    *state.mihomo_cdn_base.lock().await = Some(normalized.clone());
+    Some(normalized)
+}
+
 #[tauri::command]
 async fn mcii_engine_install(
     app: AppHandle,
     state: State<'_, AppState>,
     mirror: Option<String>,
 ) -> Result<EngineInfo, String> {
+    let cdn_base = resolve_mihomo_cdn_base(&state).await;
     state
         .engine
-        .install(mirror.as_deref(), |event| {
+        .install(mirror.as_deref(), cdn_base.as_deref(), |event| {
             let _ = app.emit("mcii:engine-install-progress", event);
         })
         .await
@@ -1077,9 +1112,10 @@ async fn mcii_engine_mirrors(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<MirrorProbe>, String> {
+    let cdn_base = resolve_mihomo_cdn_base(&state).await;
     state
         .engine
-        .probe_mirrors_with_cb(|probe| {
+        .probe_mirrors_with_cb(cdn_base.as_deref(), |probe| {
             let _ = app.emit("mcii:engine-mirror-probe", probe);
         })
         .await
@@ -1457,6 +1493,7 @@ pub fn run() {
                 engine: Arc::clone(&engine),
                 settings: Arc::new(Mutex::new(initial_settings)),
                 proxy: Arc::clone(&proxy),
+                mihomo_cdn_base: Arc::new(Mutex::new(None)),
             };
             app.manage(app_state);
 

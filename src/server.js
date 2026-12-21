@@ -43,7 +43,7 @@ const hash = value => createHash('sha256').update(value).digest();
 const tempToken = () => randomBytes(32).toString('hex');
 const passwordBytes = password => hash(password).toString('base64').replace(/=+$/,'');
 const twoHours = 2 * 60 * 60 * 1000;
-const maxCompositionSources = 30;
+const defaultMaxCompositionSources = 30;
 const maxCompositionNodes = 2000;
 const refreshBatchTimeoutMs = 60000;
 const testTicketSeconds = 12 * 60 * 60;
@@ -71,7 +71,9 @@ const webFiles={
   '/favicon.svg':['favicon.svg','image/svg+xml; charset=utf-8'],
   '/favicon.ico':['favicon.ico','image/x-icon'],
   '/assets/mcii-logo-mark.svg':['assets/mcii-logo-mark.svg','image/svg+xml; charset=utf-8'],
-  '/assets/mcii-logo-lockup.svg':['assets/mcii-logo-lockup.svg','image/svg+xml; charset=utf-8']
+  '/assets/mcii-logo-lockup.svg':['assets/mcii-logo-lockup.svg','image/svg+xml; charset=utf-8'],
+  '/all-nodes.css':['all-nodes.css','text/css; charset=utf-8'],
+  '/all-nodes.js':['all-nodes.js','text/javascript; charset=utf-8']
 };
 const isWebClient=req=>String(req.headers['x-mcii-client'] || '').trim().toLowerCase()==='web';
 const stripExitQualityFromDetails=payload=>({
@@ -644,11 +646,15 @@ export async function startServer(options={}) {
   const refreshCooldownMs=Math.max(0,Number(options.refreshCooldownMs ?? twoHours));
   const refreshBatchDeadlineMs=Math.max(100,Number(options.refreshBatchTimeoutMs ?? refreshBatchTimeoutMs));
   const inFlightDetails=new Map();
+  const inFlightCatalog=new Map();
+  const privAccessCache=new Map(); // `${epoch}:${userId}` -> boolean
+  let privAccessEpoch=null;
   const sendMail=options.sendMail ?? sendSmtpMail;
   const dataKey=parseDataKey(options.dataKey ?? process.env.MCII_DATA_KEY ?? process.env.NODEPOOL_DATA_KEY);
   const trustedCidrs=parseTrustedProxies(options.trustedProxies ?? process.env.MCII_TRUSTED_PROXIES ?? process.env.MCII_TRUSTED_PROXY);
   const serveWeb=options.serveWeb===true || process.env.MCII_SERVE_WEB==='1';
   const enableScheduler=options.enableScheduler!==false;
+  const maxCompositionSources=Math.max(1,Number(options.maxCompositionSources ?? process.env.MCII_MAX_COMPOSITION_SOURCES) || defaultMaxCompositionSources);
   const db=new Pool({
     connectionString:options.databaseUrl ?? process.env.MCII_DATABASE_URL ?? 'postgresql://mcii:mcii-local-db-password@127.0.0.1:55432/mcii',
     max:Math.max(4,Number(process.env.MCII_PG_POOL_MAX || 20) || 20),
@@ -725,7 +731,7 @@ export async function startServer(options={}) {
   const maxCachedSources = 64;
   const maxCachedBytes = 32 * 1024 * 1024;
   const maxSingleSourceBytes = 12 * 1024 * 1024;
-  const sourceNodeCache = new Map(); // cacheKey -> { nodes, bytes }
+  const sourceNodeCache = new Map(); // cacheKey -> { nodes, byId, bytes }
   let sourceNodeCacheBytes = 0;
   const inFlightSourceLoads = new Map();
   const inFlightExports = new Map();
@@ -787,7 +793,7 @@ export async function startServer(options={}) {
       [accountId, nodeIds, outcomes, delays, countries, qualities]);
   }
 
-  function putSourceNodeCache(cacheKey, nodes, approxBytes) {
+  function putSourceNodeCache(cacheKey, nodes, byId, approxBytes) {
     if (approxBytes > maxSingleSourceBytes) return;
     if (sourceNodeCache.has(cacheKey)) {
       sourceNodeCacheBytes -= sourceNodeCache.get(cacheKey).bytes;
@@ -799,7 +805,7 @@ export async function startServer(options={}) {
       sourceNodeCacheBytes -= sourceNodeCache.get(oldestKey).bytes;
       sourceNodeCache.delete(oldestKey);
     }
-    sourceNodeCache.set(cacheKey, { nodes, bytes: approxBytes });
+    sourceNodeCache.set(cacheKey, { nodes, byId, bytes: approxBytes });
     sourceNodeCacheBytes += approxBytes;
   }
 
@@ -816,34 +822,49 @@ export async function startServer(options={}) {
   function clearSourceNodeCache() {
     sourceNodeCache.clear();
     sourceNodeCacheBytes = 0;
+    privAccessCache.clear();
   }
 
-  async function loadParsedSourceNodes(sourceId, version, rawBody, exitRegions) {
+  async function loadParsedSourceNodesRaw(sourceId, version, rawBody = null) {
     const cacheKey = `${sourceId}:${version}`;
     const hit = sourceNodeCache.get(cacheKey);
     if (hit) {
       sourceNodeCache.delete(cacheKey);
       sourceNodeCache.set(cacheKey, hit);
-      return hit.nodes.map(node => ({ ...node, exitCountry: exitRegions?.[node.id]?.country ?? null }));
+      return hit;
     }
     const existing = inFlightSourceLoads.get(cacheKey);
-    if (existing) {
-      const nodes = await existing;
-      return nodes.map(node => ({ ...node, exitCountry: exitRegions?.[node.id]?.country ?? null }));
-    }
+    if (existing) return existing;
     const task = (async () => {
-      const plainBuf = await unzip(unpackSourceBody(rawBody));
+      let bodyBuf = rawBody;
+      if (!bodyBuf) {
+        const { rows: [row] } = await db.query('SELECT body FROM sources WHERE id=$1 AND version=$2', [sourceId, version]);
+        if (!row?.body) return { nodes: [], byId: new Map(), bytes: 0 };
+        bodyBuf = row.body;
+      }
+      const plainBuf = await unzip(unpackSourceBody(bodyBuf));
       const nodes = JSON.parse(plainBuf.toString('utf8'));
-      putSourceNodeCache(cacheKey, nodes, plainBuf.length * 2);
-      return nodes;
+      const byId = new Map(nodes.map(node => [node.id, node]));
+      const entry = { nodes, byId, bytes: plainBuf.length * 2 };
+      putSourceNodeCache(cacheKey, nodes, byId, entry.bytes);
+      return entry;
     })();
     inFlightSourceLoads.set(cacheKey, task);
     try {
-      const nodes = await task;
-      return nodes.map(node => ({ ...node, exitCountry: exitRegions?.[node.id]?.country ?? null }));
+      return await task;
     } finally {
       inFlightSourceLoads.delete(cacheKey);
     }
+  }
+
+  async function loadParsedSourceNodes(sourceId, version, rawBody, exitRegions) {
+    const { nodes } = await loadParsedSourceNodesRaw(sourceId, version, rawBody);
+    return nodes.map(node => ({ ...node, exitCountry: exitRegions?.[node.id]?.country ?? null }));
+  }
+
+  async function loadParsedSourceNodesById(sourceId, version) {
+    const { nodes, byId } = await loadParsedSourceNodesRaw(sourceId, version, null);
+    return { nodes, byId };
   }
 
   let settingsCache=null;
@@ -1025,6 +1046,9 @@ export async function startServer(options={}) {
     const effectiveSha=release.windowsSha256 || release.uploadedSha256 || release.githubSha256 || binMeta?.sha256 || '';
     const effectiveSize=release.windowsSize || release.uploadedSize || release.githubAssetSize || binMeta?.size || 0;
     const effectiveFileName=release.uploadedFileName || release.windowsFileName || release.githubAssetName || 'MCII-Desktop-Windows-x64.exe';
+    const mihomoBaseUrl=(release.r2Enabled && release.r2PublicBaseUrl)
+      ? `${release.r2PublicBaseUrl.replace(/\/+$/,'')}/mihomo`
+      : '';
     return {
       version:release.version,
       releaseName:release.releaseName,
@@ -1034,6 +1058,7 @@ export async function startServer(options={}) {
       distributionMode:release.distributionMode,
       downloadLimitKbps:release.downloadLimitKbps,
       githubRepo:release.githubRepo,
+      mihomoBaseUrl,
       fileName:effectiveFileName,
       sha256:effectiveSha,
       size:effectiveSize,
@@ -1188,16 +1213,28 @@ export async function startServer(options={}) {
       for (const code of parts) countrySet.add(code);
     }
     const countries=[...countrySet].sort();
+    const epoch=await get('catalog-revision') || '0';
+    if (privAccessEpoch!==epoch) {
+      privAccessCache.clear();
+      privAccessEpoch=epoch;
+    }
     let viewerCacheScope='public';
     if (!mine) {
       if (exclusive) {
         viewerCacheScope=String(user.id);
       } else {
-        const {rows:[privAccess]}=await db.query(
-          `SELECT (EXISTS(SELECT 1 FROM sources WHERE owner_id=$1 AND is_private AND enabled)
-             OR EXISTS(SELECT 1 FROM source_shares WHERE account_id=$1)) AS ok`,[user.id]
-        );
-        if (privAccess?.ok) viewerCacheScope=String(user.id);
+        const privKey=`${epoch}:${user.id}`;
+        let hasPriv=privAccessCache.get(privKey);
+        if (hasPriv===undefined) {
+          const {rows:[privAccess]}=await db.query(
+            `SELECT (EXISTS(SELECT 1 FROM sources WHERE owner_id=$1 AND is_private AND enabled)
+               OR EXISTS(SELECT 1 FROM source_shares WHERE account_id=$1)) AS ok`,[user.id]
+          );
+          hasPriv=Boolean(privAccess?.ok);
+          if (privAccessCache.size>=2000) privAccessCache.delete(privAccessCache.keys().next().value);
+          privAccessCache.set(privKey,hasPriv);
+        }
+        if (hasPriv) viewerCacheScope=String(user.id);
       }
     }
     const pageParam=q.get('page');
@@ -1215,72 +1252,103 @@ export async function startServer(options={}) {
       if (key!==sortKey || !Number.isInteger(score) || score<0 || score>50000 || !/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(date) ||
           isNaN(Date.parse(date)) || !uuid.test(id)) throw new HttpError(422,'目录游标无效');
     }
-    const epoch=await get('catalog-revision') || '0';
     const path=key('catalog',epoch,sortKey,after ? after : ('p:' + pageNum));
     const cached=await cache.get(path);
     if (cached) return JSON.parse(cached);
-    const score={
-      availability:`CASE
-        WHEN s.rank_version=s.version AND s.rank_tested_at>now()-interval '${testWindow} days' THEN s.rank_score
-        WHEN s.provider_version=s.version AND s.provider_total>0 THEN
-          round(5800.0 * (s.provider_passed::double precision / s.provider_total::double precision)
-            * (0.55 + 0.45 * LEAST(1.0, ln(1.0 + GREATEST(0.0, s.provider_passed::double precision)) / ln(61.0))))::int
-        ELSE 0 END`,
-      popular:`(SELECT count(DISTINCT sub.owner_id)::int FROM subscriptions sub WHERE sub.source_ids @> ARRAY[s.id] AND sub.owner_id <> s.owner_id)`,
-      newest:'0',
-      nodes:'s.node_count',updated:'0'
-    }[sort];
-    const searchPattern=search ? `%${search}%` : null;
-    const offset=usePage ? (pageNum - 1) * pageSize : 0;
-    const baseFilter=`FROM sources s JOIN accounts a ON a.id=s.owner_id
-      WHERE ($1::bigint IS NOT NULL OR s.enabled) AND a.enabled
-        AND ($1::bigint IS NULL OR s.owner_id=$1)
-        AND ($1::bigint IS NOT NULL OR NOT s.is_private OR s.owner_id=$10::bigint OR EXISTS (
-          SELECT 1 FROM source_shares sh WHERE sh.source_id=s.id AND sh.account_id=$10::bigint))
-        AND ($2::bigint IS NULL OR s.owner_id=$2)
-        AND ($3::text[] IS NULL OR s.exit_countries && $3::text[])
-        AND ($4::text IS NULL OR (s.provider_version=s.version AND s.provider_country=$4) OR EXISTS (
-          SELECT 1 FROM usage_reports u WHERE u.source_id=s.id AND u.source_version=s.version AND u.country=$4 AND u.tested_at>now()-interval '${testWindow} days'))
-        AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM provider_favorites f WHERE f.owner_id=$5 AND f.provider_id=s.owner_id))
-        AND ($11::boolean=false OR s.owner_id=$10::bigint OR (s.is_private AND EXISTS (
-          SELECT 1 FROM source_shares sh WHERE sh.source_id=s.id AND sh.account_id=$10::bigint)))
-        AND ($9::text IS NULL OR lower(s.title) LIKE $9 OR lower(a.display_name) LIKE $9)
-        AND ($12::boolean=false OR s.max_users IS NULL OR (
-          SELECT count(DISTINCT sub.owner_id)::int FROM subscriptions sub
-          WHERE sub.source_ids @> ARRAY[s.id] AND sub.owner_id <> s.owner_id
-        ) < s.max_users)`;
-    const filterArgs=[mine ? user.id:null,provider,countries.length ? countries : null,testRegion,favorites ? user.id:null,...cursor.slice(0,3),searchPattern,user.id,exclusive,excludeFull];
-    const timeCol=sort==='newest' ? 's.created_at' : 's.updated_at';
-    const [{rows},{rows:countRows}]=await Promise.all([
-      db.query(`WITH filtered AS NOT MATERIALIZED (
-        SELECT s.id,${timeCol} AS sort_time,${score} AS score ${baseFilter}
-      ), page AS MATERIALIZED (
-        SELECT id,sort_time,score FROM filtered
-        WHERE $6::int IS NULL OR (score,sort_time,id)<($6,$7::timestamptz,$8::uuid)
-        ORDER BY score DESC,sort_time DESC,id DESC LIMIT 25 OFFSET $13::int
-      )
-      SELECT ${cardColumns},
-        (s.is_private AND s.owner_id<>$10::bigint) AS shared_with_me,
-        p.score,
-        to_char(p.sort_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time,r.reporters,r.passed,r.failed
-      FROM page p JOIN sources s ON s.id=p.id JOIN accounts a ON a.id=s.owner_id LEFT JOIN LATERAL (
-        SELECT count(*)::int AS reporters,coalesce(sum(q.passed),0)::int AS passed,coalesce(sum(q.failed),0)::int AS failed
-        FROM usage_reports q WHERE q.source_id=s.id AND q.account_id<>s.owner_id AND q.source_version=s.version AND q.tested_at>now()-interval '${testWindow} days'
-      ) r ON true ORDER BY p.score DESC,p.sort_time DESC,p.id DESC`,
-      [...filterArgs,offset]),
-      !after ? db.query(`SELECT count(*)::int AS total ${baseFilter} AND ($6::int IS NULL OR true) AND ($7::timestamptz IS NULL OR true) AND ($8::uuid IS NULL OR true)`,filterArgs) : Promise.resolve({rows:[{total:null}]})
-    ]);
-    const items=rows.slice(0,pageSize);
-    const last=items.at(-1);
-    const total=countRows?.[0]?.total ?? null;
-    const totalPages=total!==null ? Math.max(1,Math.ceil(total/pageSize)) : null;
-    const result={
-      items,
-      next:rows.length>pageSize ? Buffer.from(JSON.stringify([last.score,last.cursor_time,last.id,sortKey])).toString('base64url') : null,
-      ...(total!==null ? { total, page:pageNum, pageSize, totalPages } : {})
-    };
-    await cache.set(path,JSON.stringify(result),{EX:30});
-    return result;
+    if (inFlightCatalog.has(path)) return inFlightCatalog.get(path);
+    const computeCatalog=(async()=>{
+      const useSubUsage=excludeFull || sort==='popular';
+      const subUsageCte=useSubUsage ? `sub_usage AS MATERIALIZED (
+        SELECT sid AS source_id, count(DISTINCT sub.owner_id)::int AS used_users
+        FROM subscriptions sub
+        CROSS JOIN LATERAL unnest(sub.source_ids) AS sid
+        JOIN sources s0 ON s0.id=sid
+        WHERE sub.owner_id<>s0.owner_id
+        GROUP BY sid
+      ), ` : '';
+      const score={
+        availability:`CASE
+          WHEN s.rank_version=s.version AND s.rank_tested_at>now()-interval '${testWindow} days' THEN s.rank_score
+          WHEN s.provider_version=s.version AND s.provider_total>0 THEN
+            round(5800.0 * (s.provider_passed::double precision / s.provider_total::double precision)
+              * (0.55 + 0.45 * LEAST(1.0, ln(1.0 + GREATEST(0.0, s.provider_passed::double precision)) / ln(61.0))))::int
+          ELSE 0 END`,
+        popular:`coalesce(su.used_users,0)`,
+        newest:'0',
+        nodes:'s.node_count',updated:'0'
+      }[sort];
+      const searchPattern=search ? `%${search}%` : null;
+      const offset=usePage ? (pageNum - 1) * pageSize : 0;
+      const subJoin=useSubUsage ? 'LEFT JOIN sub_usage su ON su.source_id=s.id' : '';
+      const fullFilter=useSubUsage
+        ? `AND ($12::boolean=false OR s.max_users IS NULL OR coalesce(su.used_users,0) < s.max_users)`
+        : `AND ($12::boolean=false OR true)`;
+      const baseFilter=`FROM sources s JOIN accounts a ON a.id=s.owner_id ${subJoin}
+        WHERE ($1::bigint IS NOT NULL OR s.enabled) AND a.enabled
+          AND ($1::bigint IS NULL OR s.owner_id=$1)
+          AND ($1::bigint IS NOT NULL OR NOT s.is_private OR s.owner_id=$10::bigint OR EXISTS (
+            SELECT 1 FROM source_shares sh WHERE sh.source_id=s.id AND sh.account_id=$10::bigint))
+          AND ($2::bigint IS NULL OR s.owner_id=$2)
+          AND ($3::text[] IS NULL OR s.exit_countries && $3::text[])
+          AND ($4::text IS NULL OR (s.provider_version=s.version AND s.provider_country=$4) OR EXISTS (
+            SELECT 1 FROM usage_reports u WHERE u.source_id=s.id AND u.source_version=s.version AND u.country=$4 AND u.tested_at>now()-interval '${testWindow} days'))
+          AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM provider_favorites f WHERE f.owner_id=$5 AND f.provider_id=s.owner_id))
+          AND ($11::boolean=false OR s.owner_id=$10::bigint OR (s.is_private AND EXISTS (
+            SELECT 1 FROM source_shares sh WHERE sh.source_id=s.id AND sh.account_id=$10::bigint)))
+          AND ($9::text IS NULL OR lower(s.title) LIKE $9 OR lower(a.display_name) LIKE $9)
+          ${fullFilter}`;
+      const filterArgs=[mine ? user.id:null,provider,countries.length ? countries : null,testRegion,favorites ? user.id:null,...cursor.slice(0,3),searchPattern,user.id,exclusive,excludeFull];
+      const timeCol=sort==='newest' ? 's.created_at' : 's.updated_at';
+      const totalCte=!after ? `, total_cte AS (SELECT count(*)::int AS total FROM filtered)` : '';
+      const totalJoin=!after ? 'CROSS JOIN total_cte' : '';
+      const totalSelect=!after ? ', total_cte.total AS total_count' : '';
+      const {rows}=await db.query(`WITH ${subUsageCte}filtered AS ${!after ? 'MATERIALIZED' : 'NOT MATERIALIZED'} (
+          SELECT s.id,${timeCol} AS sort_time,${score} AS score ${baseFilter}
+        )${totalCte}, page AS MATERIALIZED (
+          SELECT id,sort_time,score FROM filtered
+          WHERE $6::int IS NULL OR (score,sort_time,id)<($6,$7::timestamptz,$8::uuid)
+          ORDER BY score DESC,sort_time DESC,id DESC LIMIT 25 OFFSET $13::int
+        )
+        SELECT ${cardColumns},
+          (s.is_private AND s.owner_id<>$10::bigint) AS shared_with_me,
+          p.score${totalSelect},
+          to_char(p.sort_time AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time,r.reporters,r.passed,r.failed
+        FROM page p JOIN sources s ON s.id=p.id JOIN accounts a ON a.id=s.owner_id ${totalJoin} LEFT JOIN LATERAL (
+          SELECT count(*)::int AS reporters,coalesce(sum(q.passed),0)::int AS passed,coalesce(sum(q.failed),0)::int AS failed
+          FROM usage_reports q WHERE q.source_id=s.id AND q.account_id<>s.owner_id AND q.source_version=s.version AND q.tested_at>now()-interval '${testWindow} days'
+        ) r ON true ORDER BY p.score DESC,p.sort_time DESC,p.id DESC`,
+        [...filterArgs,offset]);
+      const items=rows.slice(0,pageSize);
+      const last=items.at(-1);
+      let total=null;
+      if (!after) {
+        if (rows.length) {
+          total=rows[0].total_count ?? 0;
+        } else if (offset===0) {
+          total=0;
+        } else {
+          const {rows:[cntRow]}=await db.query(
+            `WITH ${subUsageCte}filtered AS (SELECT s.id ${baseFilter} AND ($6::int IS NULL OR true) AND ($7::timestamptz IS NULL OR true) AND ($8::uuid IS NULL OR true)) SELECT count(*)::int AS total FROM filtered`,
+            filterArgs
+          );
+          total=cntRow?.total ?? 0;
+        }
+      }
+      const totalPages=total!==null ? Math.max(1,Math.ceil(total/pageSize)) : null;
+      const result={
+        items:items.map(({total_count,...rest})=>rest),
+        next:rows.length>pageSize ? Buffer.from(JSON.stringify([last.score,last.cursor_time,last.id,sortKey])).toString('base64url') : null,
+        ...(total!==null ? { total, page:pageNum, pageSize, totalPages } : {})
+      };
+      await cache.set(path,JSON.stringify(result),{EX:180});
+      return result;
+    })();
+    inFlightCatalog.set(path,computeCatalog);
+    try {
+      return await computeCatalog;
+    } finally {
+      inFlightCatalog.delete(path);
+    }
   }
 
   async function sourceRow(id, includeNodes=false, allowDisabled=false, viewerId=null) {
@@ -1312,6 +1380,7 @@ export async function startServer(options={}) {
     const page=Number(url.searchParams.get('page') ?? 0);
     const version=Number(url.searchParams.get('version'));
     const countriesRaw=url.searchParams.get('countries');
+    const withNodes=url.searchParams.get('withNodes')==='1';
     if (!Number.isInteger(page) || page<0 || page>=1000 || !Number.isInteger(version) || version<1) {
       throw new HttpError(422,'来源版本或页码无效');
     }
@@ -1329,12 +1398,16 @@ export async function startServer(options={}) {
     if (!meta) throw new HttpError(404,'来源已下架或不存在');
     await assertSourceCapacity(meta,viewerId);
     if (meta.version!==version) throw new HttpError(409,'来源已更新，请重新打开详情');
+    const formatOut=payload=>withNodes ? payload : {
+      ...payload,
+      nodes:(payload.nodes || []).map(({config,...rest})=>rest)
+    };
     const scope=meta.owner_id===viewerId ? 'owner' : (meta.is_private ? 'priv' : 'pub');
     const epoch=await get('catalog-revision') || '0';
-    const cacheKey=key('src-details',epoch,id,version,page,countries.join(',') || 'all',scope);
+    const cacheKey=key('src-details','v2',epoch,id,version,page,countries.join(',') || 'all',scope);
     const cached=await cache.get(cacheKey).catch(()=>null);
-    if (cached) return JSON.parse(cached);
-    if (inFlightDetails.has(cacheKey)) return inFlightDetails.get(cacheKey);
+    if (cached) return formatOut(JSON.parse(cached));
+    if (inFlightDetails.has(cacheKey)) return formatOut(await inFlightDetails.get(cacheKey));
     const computePromise=(async()=>{
       const start=page*detailPageSize+1;
       const end=start+detailPageSize-1;
@@ -1407,8 +1480,8 @@ export async function startServer(options={}) {
       const reports=db.query(`SELECT country,count(*)::int AS reporters,
           coalesce(sum(passed),0)::int AS passed,coalesce(sum(failed),0)::int AS failed,
           date_trunc('day',max(tested_at) AT TIME ZONE 'UTC')::date::text AS last_day
-        FROM usage_reports WHERE source_id=$1 AND source_version=$2 AND account_id<>(SELECT owner_id FROM sources WHERE id=$1) AND tested_at>now()-interval '${testWindow} days'
-        GROUP BY country ORDER BY reporters DESC`,[id,version]);
+        FROM usage_reports WHERE source_id=$1 AND source_version=$2 AND account_id<>$3 AND tested_at>now()-interval '${testWindow} days'
+        GROUP BY country ORDER BY reporters DESC`,[id,version,card.owner_id]);
       const metrics=safeNodes.length ? db.query(`SELECT
           nr.node_id AS id,
           count(*)::int AS total,
@@ -1423,15 +1496,17 @@ export async function startServer(options={}) {
       const latest=db.query(`SELECT passed,failed,tested_at,
           (SELECT round(avg((elem.value->>'delay')::int))::int FROM jsonb_each(node_results) elem
            WHERE elem.value->>'outcome'='pass' AND elem.value->>'delay' ~ '^\\d+$') AS "avgDelay"
-        FROM usage_reports WHERE source_id=$1 AND source_version=$2 AND account_id<>(SELECT owner_id FROM sources WHERE id=$1) AND tested_at>now()-interval '${testWindow} days'
-        ORDER BY tested_at DESC LIMIT 1`,[id,version]);
+        FROM usage_reports WHERE source_id=$1 AND source_version=$2 AND account_id<>$3 AND tested_at>now()-interval '${testWindow} days'
+        ORDER BY tested_at DESC LIMIT 1`,[id,version,card.owner_id]);
       const retest=db.query(`SELECT passed,failed,tested_at,country,
         (SELECT round(avg((elem.value->>'delay')::int))::int FROM jsonb_each(node_results) elem
          WHERE elem.value->>'outcome'='pass' AND elem.value->>'delay' ~ '^\\d+$') AS "avgDelay",
         ${safeNodes.length ? `(SELECT jsonb_object_agg(k,node_results->k) FROM unnest($4::text[]) AS keys(k) WHERE node_results ? k)` : `'{}'::jsonb`} AS nodes
         FROM usage_reports WHERE source_id=$1 AND source_version=$2 AND account_id=$3
           AND tested_at>now()-interval '${testWindow} days'`,safeNodes.length ? [id,version,card.owner_id,safeNodes] : [id,version,card.owner_id]);
-      const [{rows:regions},{rows:observations},{rows:latestRows},{rows:[providerRetest]}]=await Promise.all([reports,metrics,latest,retest]);
+      const parsedNodesTask=safeNodes.length ? loadParsedSourceNodesById(id,version).catch(()=>({byId:new Map()})) : Promise.resolve({byId:new Map()});
+      const [{rows:regions},{rows:observations},{rows:latestRows},{rows:[providerRetest]},parsedPack]=await Promise.all([reports,metrics,latest,retest,parsedNodesTask]);
+      const byId=parsedPack?.byId ?? new Map();
       const {nodes:retestedNodes,...retestSummary}=providerRetest ?? {};
       const usersByNode=new Map(observations.map(item=>[item.id,item]));
       const mergedExitFor=(nodeId)=>{
@@ -1460,8 +1535,11 @@ export async function startServer(options={}) {
       };
       const payload={...card,filteredNodeCount:filtered_node_count ?? card.node_count,regions,latestReport:latestRows[0] ?? null,providerRetest:providerRetest ? retestSummary : null,sampleLimit:detailReporterLimit,nodes:safeNodes.map(nodeId=>{
         const obs=usersByNode.get(nodeId);
+        const fullNode=byId.get(nodeId);
         return {
-          id:nodeId,provider:provider_nodes?.[nodeId] ?? null,providerRetest:retestedNodes?.[nodeId] ?? null,
+          id:nodeId,
+          ...(fullNode?.config ? {config:fullNode.config} : {}),
+          provider:provider_nodes?.[nodeId] ?? null,providerRetest:retestedNodes?.[nodeId] ?? null,
           usage:obs ? {id:obs.id,total:obs.total,passed:obs.passed,delay:obs.delay} : null,
           exitRegion:mergedExitFor(nodeId)
         };
@@ -1471,7 +1549,7 @@ export async function startServer(options={}) {
     })();
     inFlightDetails.set(cacheKey,computePromise);
     try {
-      return await computePromise;
+      return formatOut(await computePromise);
     } finally {
       inFlightDetails.delete(cacheKey);
     }
@@ -2332,7 +2410,8 @@ export async function startServer(options={}) {
         subscriptions:{items:subsRes.rows.map(row=>serializeSubscription(row,subOrigins))},
         ruleProfiles:{items:[{id:0,name:officialProfile.name,readonly:true},...profilesRes.rows]},
         favoriteProviderIds:favsRes.rows.map(r=>String(r.provider_id)),
-        defaultFilterKeywords
+        defaultFilterKeywords,
+        limits:{maxCompositionSources,maxCompositionNodes}
       });
     }
     if (path==='/api/auth/logout' && method==='POST') {
@@ -2867,8 +2946,15 @@ export async function startServer(options={}) {
             (s.enabled AND a.enabled AND (NOT s.is_private OR s.owner_id=$2::bigint OR EXISTS(
               SELECT 1 FROM source_shares sh WHERE sh.source_id=s.id AND sh.account_id=$2::bigint))) AS available
             FROM sources AS s JOIN accounts a ON a.id=s.owner_id
-            WHERE s.id=ANY($1::uuid[]) ORDER BY s.id FOR UPDATE OF s`,[ids,user.id]);
+            WHERE s.id=ANY($1::uuid[]) ORDER BY s.id`,[ids,user.id]);
           const incoming=new Map(rows.map(row=>[row.id,row]));
+          const parsedBySource=new Map();
+          await Promise.all(ids.map(async sourceId=>{
+            const target=wanted.get(sourceId);
+            const current=incoming.get(sourceId);
+            if (!current?.available || current.version!==target.version) return;
+            parsedBySource.set(sourceId,await loadParsedSourceNodes(current.id,current.version,current.body,current.exit_regions));
+          }));
           const currentForRebase=new Map();
           const selections=[];
           const followedSourceIds=[];
@@ -2896,7 +2982,7 @@ export async function startServer(options={}) {
                 WHERE source_ids @> ARRAY[$1::uuid] AND owner_id<>$2`,[sourceId,current.owner_id,user.id]);
               if (!count.mine && count.used>=current.max_users) throw new HttpError(409,'来源「'+current.title+'」使用人数已满');
             }
-            const nodes=await loadParsedSourceNodes(current.id,current.version,current.body,current.exit_regions);
+            const nodes=parsedBySource.get(sourceId) ?? await loadParsedSourceNodes(current.id,current.version,current.body,current.exit_regions);
             const byId=new Map(nodes.map(node=>[node.id,node]));
             currentForRebase.set(sourceId,{available:true,title:current.title,providerId:current.owner_id,version:current.version,nodes});
             if (target.follow) {
@@ -2940,9 +3026,9 @@ export async function startServer(options={}) {
           const params=[id ?? randomUUID(),user.id,title,packed,selections.map(s=>s.id),selections.map(s=>s.version),JSON.stringify(selections),profileId,[...new Set(followedSourceIds)]];
           const result=id
             ? await client.query(`UPDATE subscriptions SET title=$3,body=$4,source_ids=$5,source_versions=$6,selected_sources=$7,profile_id=$8,followed_source_ids=$9,updated_at=clock_timestamp(),last_pulled_at=now()
-                 WHERE id=$1 AND owner_id=$2 RETURNING id,title,token,updated_at,last_pulled_at,followed_source_ids`,params)
+                 WHERE id=$1 AND owner_id=$2 RETURNING id,title,token,updated_at,last_pulled_at,source_ids,followed_source_ids,source_versions,profile_id`,params)
             : await client.query(`INSERT INTO subscriptions(id,owner_id,title,body,source_ids,source_versions,selected_sources,profile_id,followed_source_ids,token,last_pulled_at)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()) RETURNING id,title,token,updated_at,last_pulled_at,followed_source_ids`,[...params,tempToken()]);
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now()) RETURNING id,title,token,updated_at,last_pulled_at,source_ids,followed_source_ids,source_versions,profile_id`,[...params,tempToken()]);
           await client.query('COMMIT');
           for (const sel of selections) {
             void db.query(recomputeSourceRank,[sel.id,sel.version]).catch(()=>{});

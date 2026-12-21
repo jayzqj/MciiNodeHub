@@ -103,7 +103,7 @@ if (!window.mcii && !window.__TAURI__?.core?.invoke && ['http:', 'https:'].inclu
     subscriptionYaml:id=>text('/api/subscriptions/'+encodeURIComponent(id)+'/yaml'),
     compositionYaml:input=>text('/api/compositions/yaml',{method:'POST',body:input}),
     details:(id,version,page,countries=null)=>{
-      const params=new URLSearchParams({version,page});
+      const params=new URLSearchParams({version,page,withNodes:'1'});
       if (Array.isArray(countries) && countries.length) params.set('countries',countries.map(c=>String(c).toUpperCase()).join(','));
       return json(pathFor(id)+'/details?'+params);
     },
@@ -122,7 +122,7 @@ if (!window.mcii && !window.__TAURI__?.core?.invoke && ['http:', 'https:'].inclu
     copy:value=>navigator.clipboard.writeText(value),
     engineStatus:async()=>({installed:false}),
     engineMirrors:desktopOnly,
-    appVersion:async()=>'1.0.6',
+    appVersion:async()=>'1.0.7',
     onEngineMirrorProbe:()=>()=>{},
     updateMirrors:desktopOnly,
     updateCheck:desktopOnly,

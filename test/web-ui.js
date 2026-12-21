@@ -507,12 +507,17 @@ test('Server Portal serves product overview, live stats, downloads & interactive
   const webHeaders = { Authorization: `Bearer ${token}`, 'X-MCII-Client': 'web', 'Content-Type': 'application/json' };
   const desktopHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
-  // 1. Datacenter / IP quality stripped on web, retained on desktop
+  // 1. Datacenter / IP quality stripped on web, retained on desktop; withNodes=1 embeds configs cleanly
   const detDesktop = await (await fetch(`${app.url}/api/sources/${partialId}/details?version=1&page=0`, { headers: desktopHeaders })).json();
   const detWeb = await (await fetch(`${app.url}/api/sources/${partialId}/details?version=1&page=0`, { headers: webHeaders })).json();
+  const detWithNodes = await (await fetch(`${app.url}/api/sources/${partialId}/details?version=1&page=0&withNodes=1`, { headers: webHeaders })).json();
   assert.ok(detDesktop.nodes.some(n => n.exitRegion?.quality), 'desktop should see exit quality');
   assert.equal(detWeb.nodes.some(n => n.exitRegion?.quality), false, 'web must strip exit quality');
+  assert.equal(detWeb.nodes.some(n => n.config), false, 'legacy details without withNodes=1 must omit config');
+  assert.ok(detWithNodes.nodes.every(n => n.config && n.config.name), 'details?withNodes=1 must embed node config');
   assert.ok(detWeb.nodes.some(n => n.usage), 'web should keep community usage stats');
+  const relPayload = await (await fetch(`${app.url}/api/client/release`)).json();
+  assert.equal(typeof relPayload.mihomoBaseUrl, 'string', 'release payload must expose mihomoBaseUrl');
 
   // 2. Source publish / patch / delete blocked on web (403)
   assert.equal((await fetch(`${app.url}/api/sources`, { method: 'POST', headers: webHeaders, body: JSON.stringify({ title: 'x' }) })).status, 403);
@@ -587,11 +592,34 @@ test('Server Portal serves product overview, live stats, downloads & interactive
   assert.match(await page.locator('#modal-title').textContent(), /下载桌面客户端/);
   await page.getByRole('button', { name: '关闭', exact: true }).click();
   await page.locator('#app-modal').waitFor({ state: 'hidden' });
-  // Open source details -> verify quality gate & no test button
+  // Open source details -> verify quality gate, no test button, and zero /nodes download on open
+  const detailReqs = [];
+  const onDetailReq = req => {
+    const u = req.url();
+    if (/\/api\/sources\/[^/]+\/(nodes|details)/.test(u)) detailReqs.push(u);
+  };
+  page.on('request', onDetailReq);
   await page.locator('.card-title').first().click();
   await page.locator('.web-quality-gate').first().waitFor({ state: 'visible' });
+  page.off('request', onDetailReq);
+  assert.equal(detailReqs.some(u => /\/nodes(\?|$)/.test(u)), false, 'openDetails must not download full /nodes');
+  assert.equal(detailReqs.some(u => /\/details\?.*withNodes=1/.test(u)), true, 'openDetails must request details?withNodes=1');
   assert.equal(await page.locator('#details-test').isVisible(), false);
   await capture('web-app-desktop-dark');
+  // Save from compose workbench -> new subscription card appears immediately in #subscriptions-list
+  // Free one slot so webUser is at 2/3 (within the 3-subscription web limit; note desk4th was created too, so delete 2)
+  const existingSubs = (await (await fetch(`${app.url}/api/subscriptions`, { headers: wuWeb })).json()).items;
+  for (const s of existingSubs.slice(2)) {
+    await fetch(`${app.url}/api/subscriptions/${s.id}`, { method: 'DELETE', headers: wuWeb });
+  }
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.locator('.card-title').first().click();
+  await page.locator('#details-nodes .node-card .check-toggle-btn').first().click();
+  await page.locator('#details-import').click();
+  await page.locator('[data-tab="compose"]').click();
+  await page.locator('#save-form input[name="title"]').fill('即时保存验证订阅');
+  await page.locator('#save-form button[type="submit"]').click();
+  await page.locator('#subscriptions-list .subscription-config h2', { hasText: '即时保存验证订阅' }).waitFor({ state: 'visible', timeout: 5000 });
   // Strategy groups tab (read-only, no test bolt button)
   await page.locator('[data-tab="proxy-groups"]').click();
   await page.locator('.proxy-group-card').first().waitFor({ state: 'visible' });
