@@ -43,7 +43,7 @@ const hash = value => createHash('sha256').update(value).digest();
 const tempToken = () => randomBytes(32).toString('hex');
 const passwordBytes = password => hash(password).toString('base64').replace(/=+$/,'');
 const twoHours = 2 * 60 * 60 * 1000;
-const maxCompositionSources = 30;
+const defaultMaxCompositionSources = 30;
 const maxCompositionNodes = 2000;
 const refreshBatchTimeoutMs = 60000;
 const testTicketSeconds = 12 * 60 * 60;
@@ -71,7 +71,9 @@ const webFiles={
   '/favicon.svg':['favicon.svg','image/svg+xml; charset=utf-8'],
   '/favicon.ico':['favicon.ico','image/x-icon'],
   '/assets/mcii-logo-mark.svg':['assets/mcii-logo-mark.svg','image/svg+xml; charset=utf-8'],
-  '/assets/mcii-logo-lockup.svg':['assets/mcii-logo-lockup.svg','image/svg+xml; charset=utf-8']
+  '/assets/mcii-logo-lockup.svg':['assets/mcii-logo-lockup.svg','image/svg+xml; charset=utf-8'],
+  '/all-nodes.css':['all-nodes.css','text/css; charset=utf-8'],
+  '/all-nodes.js':['all-nodes.js','text/javascript; charset=utf-8']
 };
 const isWebClient=req=>String(req.headers['x-mcii-client'] || '').trim().toLowerCase()==='web';
 const stripExitQualityFromDetails=payload=>({
@@ -649,6 +651,7 @@ export async function startServer(options={}) {
   const trustedCidrs=parseTrustedProxies(options.trustedProxies ?? process.env.MCII_TRUSTED_PROXIES ?? process.env.MCII_TRUSTED_PROXY);
   const serveWeb=options.serveWeb===true || process.env.MCII_SERVE_WEB==='1';
   const enableScheduler=options.enableScheduler!==false;
+  const maxCompositionSources=Math.max(1,Number(options.maxCompositionSources ?? process.env.MCII_MAX_COMPOSITION_SOURCES) || defaultMaxCompositionSources);
   const db=new Pool({
     connectionString:options.databaseUrl ?? process.env.MCII_DATABASE_URL ?? 'postgresql://mcii:mcii-local-db-password@127.0.0.1:55432/mcii',
     max:Math.max(4,Number(process.env.MCII_PG_POOL_MAX || 20) || 20),
@@ -2332,7 +2335,8 @@ export async function startServer(options={}) {
         subscriptions:{items:subsRes.rows.map(row=>serializeSubscription(row,subOrigins))},
         ruleProfiles:{items:[{id:0,name:officialProfile.name,readonly:true},...profilesRes.rows]},
         favoriteProviderIds:favsRes.rows.map(r=>String(r.provider_id)),
-        defaultFilterKeywords
+        defaultFilterKeywords,
+        limits:{maxCompositionSources,maxCompositionNodes}
       });
     }
     if (path==='/api/auth/logout' && method==='POST') {

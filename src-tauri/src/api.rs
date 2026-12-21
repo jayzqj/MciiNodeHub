@@ -6,14 +6,15 @@ use reqwest::redirect::Policy;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, Theme, WebviewWindow};
 use tokio::sync::Mutex;
 use url::Url;
 
 #[cfg(debug_assertions)]
-const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8764";
+pub const DEFAULT_ORIGIN: &str = "http://127.0.0.1:8764";
 #[cfg(not(debug_assertions))]
-const DEFAULT_ORIGIN: &str = "https://proxy.mcii.cc";
+pub const DEFAULT_ORIGIN: &str = "https://proxy.mcii.cc";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppearanceFile {
@@ -30,6 +31,8 @@ pub struct DesktopSettings {
     pub update_source: String,
     pub update_repo: String,
     pub auto_check_update: bool,
+    #[serde(default)]
+    pub api_origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -51,6 +54,7 @@ impl Default for DesktopSettings {
             update_source: "auto".to_string(),
             update_repo: crate::updater::DEFAULT_REPO.to_string(),
             auto_check_update: true,
+            api_origin: None,
         }
     }
 }
@@ -93,6 +97,20 @@ impl DesktopSettings {
         } else {
             crate::updater::DEFAULT_REPO.to_string()
         };
+        if let Some(raw) = self.api_origin.as_deref() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                self.api_origin = None;
+            } else if let Ok(url) = normalize_api_origin(trimmed) {
+                self.api_origin = if is_default_origin(&url) {
+                    None
+                } else {
+                    Some(url.origin().ascii_serialization())
+                };
+            } else {
+                self.api_origin = None;
+            }
+        }
         self
     }
 }
@@ -100,6 +118,8 @@ impl DesktopSettings {
 #[derive(Clone)]
 pub struct AppState {
     pub origin: Url,
+    pub custom_origin: Arc<std::sync::RwLock<Option<Url>>>,
+    pub env_origin_locked: bool,
     pub data_dir: PathBuf,
     pub client: reqwest::Client,
     pub session: Arc<Mutex<Option<String>>>,
@@ -108,18 +128,86 @@ pub struct AppState {
     pub engine: Arc<crate::engine::Engine>,
     pub settings: Arc<Mutex<DesktopSettings>>,
     pub proxy: Arc<crate::proxy::ProxyManager>,
+    pub all_nodes: Arc<crate::all_nodes::AllNodesManager>,
 }
 
-pub fn resolve_origin() -> Result<Url, String> {
-    let raw = std::env::var("MCII_API_URL").unwrap_or_else(|_| DEFAULT_ORIGIN.to_string());
-    let parsed = Url::parse(&raw).map_err(|_| "MCII API 地址无效".to_string())?;
+impl AppState {
+    pub fn effective_origin(&self) -> Url {
+        self.custom_origin
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.origin.clone())
+    }
+
+    pub async fn current_origin(&self) -> Url {
+        self.effective_origin()
+    }
+}
+
+pub fn default_origin_url() -> Url {
+    Url::parse(DEFAULT_ORIGIN).expect("default origin must be valid URL")
+}
+
+pub fn normalize_api_origin(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default_origin_url());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "MCII API 地址无效".to_string())?;
     let host = parsed.host_str().unwrap_or_default();
     let valid_scheme = matches!(parsed.scheme(), "https" | "http");
     let valid_http = parsed.scheme() != "http" || host == "127.0.0.1";
     if !valid_scheme || !parsed.username().is_empty() || parsed.password().is_some() || !valid_http {
-        return Err("MCII API 必须使用 HTTPS 或本机地址".to_string());
+        return Err("MCII API 必须使用 HTTPS 或本机地址（http://127.0.0.1）".to_string());
     }
-    Ok(parsed)
+    let origin_str = parsed.origin().ascii_serialization();
+    Url::parse(&origin_str).map_err(|_| "MCII API 地址无效".to_string())
+}
+
+pub fn is_default_origin(origin: &Url) -> bool {
+    origin.origin().ascii_serialization() == default_origin_url().origin().ascii_serialization()
+}
+
+pub fn origin_hash12(origin: &Url) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(origin.origin().ascii_serialization().as_bytes());
+    hex::encode(hasher.finalize())[..12].to_string()
+}
+
+pub fn session_path_for(data_dir: &Path, origin: &Url) -> PathBuf {
+    if is_default_origin(origin) {
+        data_dir.join("session.enc")
+    } else {
+        data_dir.join(format!("session-{}.enc", origin_hash12(origin)))
+    }
+}
+
+pub fn env_origin_value() -> Option<String> {
+    std::env::var("MCII_API_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub fn resolve_origin_from_settings(settings: &DesktopSettings) -> Result<(Url, bool), String> {
+    if let Some(env_raw) = env_origin_value() {
+        return normalize_api_origin(&env_raw).map(|u| (u, true));
+    }
+    if let Some(custom) = settings.api_origin.as_deref() {
+        if let Ok(url) = normalize_api_origin(custom) {
+            return Ok((url, false));
+        }
+    }
+    Ok((default_origin_url(), false))
+}
+
+#[allow(dead_code)]
+pub fn resolve_origin() -> Result<Url, String> {
+    if let Some(env_raw) = env_origin_value() {
+        return normalize_api_origin(&env_raw);
+    }
+    Ok(default_origin_url())
 }
 
 pub fn resolve_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -223,8 +311,8 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     Ok(cipher.to_vec())
 }
 
-pub fn restore_session(data_dir: &Path) -> Option<String> {
-    let bytes = std::fs::read(data_dir.join("session.enc")).ok()?;
+pub fn restore_session_for(data_dir: &Path, origin: &Url) -> Option<String> {
+    let bytes = std::fs::read(session_path_for(data_dir, origin)).ok()?;
     let plain = dpapi_unprotect(&bytes).ok()?;
     let token = String::from_utf8(plain).ok()?;
     if token.is_empty() {
@@ -236,8 +324,9 @@ pub fn restore_session(data_dir: &Path) -> Option<String> {
 
 pub async fn save_session(state: &AppState, token: Option<String>) -> Result<(), String> {
     let mut guard = state.session.lock().await;
+    let origin = state.effective_origin();
     *guard = token.clone();
-    let path = state.data_dir.join("session.enc");
+    let path = session_path_for(&state.data_dir, &origin);
     match token {
         None => {
             let _ = tokio::fs::remove_file(path).await;
@@ -359,11 +448,13 @@ pub async fn api_request_checked(
     etag: Option<&str>,
 ) -> Result<reqwest::Response, (Option<u16>, String)> {
     validate_api_path(path).map_err(|m| (None, m))?;
-    let url = state
-        .origin
+    let (origin, token) = {
+        let session_guard = state.session.lock().await;
+        (state.effective_origin(), session_guard.clone())
+    };
+    let url = origin
         .join(path)
         .map_err(|_| (None, "无效请求地址".to_string()))?;
-    let token = state.session.lock().await.clone();
 
     let mut headers = HeaderMap::new();
     if let Some(tok) = token {
@@ -386,7 +477,7 @@ pub async fn api_request_checked(
     }
     let response = req.send().await.map_err(|e| {
         let msg = if e.is_connect() {
-            format!("无法连接服务端（{}），请确认服务端已启动且地址可达", state.origin)
+            format!("无法连接服务端（{}），请确认服务端已启动且地址可达", origin)
         } else if e.is_timeout() {
             "连接服务端超时，请检查网络或稍后重试".to_string()
         } else {

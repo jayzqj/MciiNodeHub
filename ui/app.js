@@ -32,7 +32,7 @@ const USER_TEST_CACHE_PREFIX = 'mcii:userTestCache:v1:';
 let userTestCacheSaveTimer = null;
 
 function userTestCacheKey(userId = state.user?.id) {
-  return `${USER_TEST_CACHE_PREFIX}${userId ?? 'anon'}`;
+  return `${USER_TEST_CACHE_PREFIX}${window.mciiAllNodes?.scopeCachePrefix?.() || ''}${userId ?? 'anon'}`;
 }
 
 function flushUserTestCache(userId = state.user?.id) {
@@ -46,6 +46,7 @@ function flushUserTestCache(userId = state.user?.id) {
     id,
     outcome: r.outcome,
     delay: r.delay ?? null,
+    exitIp: r.exitIp ?? null,
     exitCountry: r.exitCountry ?? null,
     ipQuality: r.ipQuality ?? null,
     testedAt: r.testedAt || Date.now()
@@ -114,6 +115,7 @@ function saveProxyDelay(name, delay) {
       id: meta.id,
       outcome: cleanDelay > 0 ? 'pass' : 'timeout',
       delay: cleanDelay > 0 ? cleanDelay : undefined,
+      exitIp: prev?.exitIp ?? undefined,
       exitCountry: prev?.exitCountry ?? meta.exitCountry ?? undefined,
       ipQuality: prev?.ipQuality ?? undefined,
       testedAt: Date.now()
@@ -1408,6 +1410,7 @@ function resetWorkspace() {
   state.editingRule = null;
   state.updateHasNotified = false;
   state.updateInfo = null;
+  window.mciiAllNodes?.onReset?.();
   renderUpdateReleaseState?.();
 
   $('publish-form').reset();
@@ -1442,7 +1445,7 @@ const BOOT_SNAP_TTL = 10 * 60 * 1000;
 
 function readBootSnap(userId) {
   try {
-    const raw = localStorage.getItem(BOOT_SNAP_PREFIX + userId);
+    const raw = localStorage.getItem(BOOT_SNAP_PREFIX + (window.mciiAllNodes?.scopeCachePrefix?.() || '') + userId);
     if (!raw) return null;
     const snap = JSON.parse(raw);
     if (!snap || typeof snap.savedAt !== 'number' || Date.now() - snap.savedAt > BOOT_SNAP_TTL) return null;
@@ -1460,7 +1463,7 @@ function writeBootSnap(userId, boot) {
       ruleProfiles: boot?.ruleProfiles?.items || [],
       favoriteProviderIds: Array.isArray(boot?.favoriteProviderIds) ? boot.favoriteProviderIds : []
     };
-    localStorage.setItem(BOOT_SNAP_PREFIX + userId, JSON.stringify(snap));
+    localStorage.setItem(BOOT_SNAP_PREFIX + (window.mciiAllNodes?.scopeCachePrefix?.() || '') + userId, JSON.stringify(snap));
   } catch {}
 }
 
@@ -1503,6 +1506,7 @@ function applyBootData(boot) {
   if (Array.isArray(boot?.defaultFilterKeywords)) {
     state.defaultKeywords = boot.defaultFilterKeywords;
   }
+  window.mciiAllNodes?.onBootData?.(boot);
 }
 
 function hideBootSplash() {
@@ -1534,7 +1538,9 @@ async function setUser(user) {
   const aAdm = $('account-admin-link');
   if (sAdm) sAdm.hidden = !showAdminEntry;
   if (aAdm) aAdm.hidden = !showAdminEntry;
+  await window.mciiAllNodes?.beforeUserInit?.(user);
   loadUserTestCache(user.id);
+  window.mciiAllNodes?.onUserChanged?.(user);
   if (typeof api.origin === 'function') {
     apiOrigin = String(await api.origin().catch(() => '') || '').replace(/\/+$/, '');
   }
@@ -1667,6 +1673,7 @@ async function showTab(next, { restoreDiscover = false, fromTour = false } = {})
       drawCards();
     }
   }
+  if (next === 'all-nodes') { await window.mciiAllNodes?.onShowTab?.(); }
   if (next === 'publish') {
     if (state.mySources.length && !isStale('publish', 30000)) {
       // Already rendered; refresh quietly if stale
@@ -2594,6 +2601,7 @@ function openNodeDetailModal(node, sample, local, snapshot) {
     ['传输协议', `${String(node.config.type || '').toUpperCase()}${node.config.network ? ' / ' + node.config.network : ''}`],
     ['服务器地址', `${node.config.server}:${node.config.port}`],
     ['实测出口', exitVerified ? `${exitVerified.name} (${exitVerified.code})${exitVerified.verifiedAt ? ' · ' + time(exitVerified.verifiedAt) : ''}` : '出口地区未知'],
+    ...(!api.isWeb && local?.exitIp ? [['实测出口 IP', local.exitIp]] : []),
     ['提供者自测', sample?.provider ? latencyLabel(sample.provider) : '未测'],
     ...(sample?.providerRetest ? [['提供者复测', latencyLabel(sample.providerRetest)]] : []),
     ['用户均值', sample?.usage ? `${sample.usage.delay === null ? '无延迟记录' : sample.usage.delay + ' ms'} · ${sample.usage.passed} / ${sample.usage.total} 可用` : '暂无'],
@@ -3526,6 +3534,7 @@ function drawWorkspace() {
 
   if (state.compose.view === 'sources') drawComposeSourceCards();
   else drawComposeNodesTable();
+  window.mciiAllNodes?.onDrawWorkspace?.();
   drawBasket();
 }
 
@@ -3880,6 +3889,7 @@ $('save-form').onsubmit = event => {
     }
     const sources = composePayloadSources();
     if (!sources.length) throw new Error('请至少保留一个来源中的节点');
+    if (await window.mciiAllNodes?.handleComposeSave?.(form, sources, Number($('save-profile').value || 0))) return;
     if (sources.length > 30) throw new Error('单条订阅最多组合 30 个来源，请精简来源数量');
     const approxNodes = [...state.compose.sources.values()].reduce((sum, s) => sum + (s.follow ? Number(s.nodeCount || s.total || 0) : (s.selectedEntries?.length || 0)), 0);
     if (approxNodes > 2000) throw new Error(`单条订阅最多导出 2000 个节点（当前约 ${approxNodes} 个），请精简节点以避免客户端卡顿`);
@@ -3916,6 +3926,7 @@ $('export').onclick = async () => {
     const title = $('save-form').elements.title.value.trim() || state.compose.editingSubTitle || 'MCII-订阅';
     if (sources.length) {
       const profileId = Number($('save-profile').value || 0);
+      if (await window.mciiAllNodes?.handleComposeExport?.(sources, title, profileId)) return;
       const yaml = await api.compositionYaml({ profileId, sources });
       const saved = await api.downloadYaml(yaml, `${title}.yaml`);
       if (saved) message('已保存 YAML 配置文件');
@@ -3942,6 +3953,7 @@ async function startProxyFromCompose() {
   const activeSources = [];
   if (exportSources.length) {
     const profileId = Number($('save-profile').value || 0);
+    if (await window.mciiAllNodes?.handleComposeStartProxy?.(exportSources, title, profileId)) return;
     yaml = await api.compositionYaml({ profileId, sources: exportSources });
     for (const src of state.compose.sources.values()) {
       if (src.status === 'source_unavailable') continue;
@@ -6906,6 +6918,7 @@ async function openSettingsModal(initialTab = 'proxy') {
   syncConcurrencyPresets($('settings-concurrency').value);
   syncSettingsThemeButtons();
   switchSettingsTab(api.isWeb && (initialTab === 'proxy' || initialTab === 'update') ? 'profile' : initialTab);
+  window.mciiAllNodes?.onOpenSettings?.();
   settingsModal.hidden = false;
   if (activeSettingsTab === 'proxy') $('settings-concurrency').focus();
   else if (activeSettingsTab === 'profile') $('settings-display-name').focus();
@@ -7118,6 +7131,7 @@ $('settings-clear-cache-btn').onclick = () => {
   if (state.tab === 'proxy-groups') renderProxyGroups();
   if (state.subDetail) renderSubscriptionDetail();
   if (state.tab === 'compose') drawComposeNodesTable();
+  void window.mciiAllNodes?.onClearCache?.();
   message('已清空本机测速缓存');
 };
 
@@ -8427,6 +8441,7 @@ if (api.onTestNodeResult) {
     saveNodeTestResult(result.id, result);
     state.testingNodes.delete(result.id);
     if (state.tab === 'details' && state.detail) drawDetailsNodes();
+    window.mciiAllNodes?.onTestNodeResult?.(result);
   });
 }
 
@@ -8668,6 +8683,7 @@ $('reload').onclick = () => perform(() => catalog(state.discoverPage || 1));
 $('import').onclick = () => perform(openMultiSourceImportModal);
 
 api.onProgress(({ mode, completed, total }) => {
+  if (window.mciiAllNodes?.onProgress?.({ mode, completed, total })) return;
   if (mode==='usage' && activeTest) {
     activeTest.ready=true;
     updateTestCancel(activeTest.area);
@@ -9580,4 +9596,13 @@ async function bootstrapSession() {
     }
   }
 }
+window.__mciiAppBridge = {
+  state, element, button, message, openModal, perform, navigateTo, handleEngineError, showTab,
+  drawBasket, drawWorkspace, composeUniqueTestableNodes, composePayloadSources, composeExportablePayloadSources,
+  createCheckBtn, renderQualityBadges, openNodeDetailModal, bindCountryPicker, ALL_FILTER_COUNTRIES,
+  setProgressUI, latencyLabel, time, errorMessage, saveNodeTestResult, scheduleSaveUserTestCache,
+  flushUserTestCache, setUser, closeSettingsModal, refreshAuthOptions, refreshAvailableOAuth,
+  indexProxyNodeMetaFromSources, sourcesForMeta, applyOfflineGroupSelectionsToLive, renderProxyStatus,
+  hydrateIconSlots, loadJsonStorage, saveJsonStorage, setApiOriginGlobal: v => { apiOrigin = v; }
+};
 void bootstrapSession();

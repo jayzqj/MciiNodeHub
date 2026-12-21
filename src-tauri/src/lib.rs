@@ -23,8 +23,10 @@ fn disable_browser_chrome(window: &tauri::WebviewWindow) {
     });
 }
 
+mod all_nodes;
 mod engine;
 mod nodes;
+mod profiles_local;
 mod proxy;
 mod tray;
 mod updater;
@@ -40,9 +42,11 @@ use url::Url;
 
 use api::{
     api_json, api_request, api_request_checked, apply_window_theme, build_http_client,
-    resolve_data_dir, resolve_origin, restore_appearance, restore_session, restore_settings,
-    save_session, save_settings, set_appearance, validate_uuid, AppState, DesktopSettings,
+    resolve_data_dir, resolve_origin_from_settings, restore_appearance, restore_session_for,
+    restore_settings, save_session, save_settings, set_appearance, validate_uuid, AppState,
+    DesktopSettings,
 };
+use all_nodes::AllNodesManager;
 use engine::{Engine, EngineInfo, MirrorProbe, ProgressEvent, TestResult};
 use nodes::{
     export_yaml, fetch_upstream, normalize_nodes, normalize_with_keywords, signature_of,
@@ -167,7 +171,9 @@ async fn store_sign_in(state: &AppState, data: Value) -> Result<Value, String> {
         .ok_or_else(|| "未返回会话凭证".to_string())?
         .to_string();
     let user = data.get("user").cloned().unwrap_or(Value::Null);
+    state.all_nodes.reset_context().await;
     save_session(state, Some(token)).await?;
+    state.all_nodes.reset_context().await;
     Ok(user)
 }
 
@@ -207,7 +213,7 @@ async fn mcii_oauth_start(state: State<'_, AppState>, provider: String, link: bo
     }))).await?;
     let url = data.get("url").and_then(Value::as_str).and_then(|value| Url::parse(value).ok())
         .ok_or_else(|| "未返回授权地址".to_string())?;
-    if url.origin() != state.origin.origin()
+    if url.origin() != state.effective_origin().origin()
         || !url.path().starts_with("/api/auth/oauth/browser/")
         || !url.username().is_empty() || url.password().is_some()
         || url.query().is_some() || url.fragment().is_some() {
@@ -263,6 +269,7 @@ async fn mcii_me(state: State<'_, AppState>) -> Result<Value, String> {
             .map_err(|e| format!("解析响应失败: {e}")),
         Err((Some(401), _)) => {
             let _ = save_session(&state, None).await;
+            state.all_nodes.reset_context().await;
             Ok(Value::Null)
         }
         Err((_, msg)) => Err(msg),
@@ -319,6 +326,7 @@ async fn mcii_logout(state: State<'_, AppState>) -> Result<(), String> {
     if state.session.lock().await.is_some() {
         let _ = api_request(&state, Method::POST, "/api/auth/logout", None, None).await;
     }
+    state.all_nodes.reset_context().await;
     save_session(&state, None).await
 }
 
@@ -666,7 +674,7 @@ async fn mcii_source_edit_info(state: State<'_, AppState>, id: String) -> Result
 
 #[tauri::command]
 fn mcii_origin(state: State<'_, AppState>) -> String {
-    state.origin.as_str().trim_end_matches('/').to_string()
+    state.effective_origin().as_str().trim_end_matches('/').to_string()
 }
 
 #[tauri::command]
@@ -1118,12 +1126,15 @@ async fn mcii_test(
     }
 
     let concurrency = state.settings.lock().await.test_concurrency;
+    let captured_ctx = state.all_nodes.capture_context(&state).await.ok();
+    let ctx_res = captured_ctx.clone();
     let app_clone = app.clone();
     let app_res = app.clone();
     let mode_clone = mode.clone();
     let mode_res = mode.clone();
+    let all_nodes_res = Arc::clone(&state.all_nodes);
     let cancellable = normalized.nodes.len() > 1 || mode == "publish";
-    state
+    let test_results = state
         .engine
         .test_with_callbacks(
             &normalized.nodes,
@@ -1145,9 +1156,19 @@ async fn mcii_test(
                     "mcii:test-node-result",
                     json!({ "mode": mode_res, "result": res }),
                 );
+                if let Some(c) = ctx_res.clone() {
+                    let m = Arc::clone(&all_nodes_res);
+                    tokio::spawn(async move {
+                        let _ = m.record_results_for_ctx(&c, std::slice::from_ref(&res), false).await;
+                    });
+                }
             },
         )
-        .await
+        .await?;
+    if let Some(ctx) = captured_ctx.as_ref() {
+        let _ = state.all_nodes.record_results_for_ctx(ctx, &test_results, true).await;
+    }
+    Ok(test_results)
 }
 
 #[tauri::command]
@@ -1414,20 +1435,6 @@ pub fn run() {
         return;
     }
 
-    let origin = match resolve_origin() {
-        Ok(u) => u,
-        Err(err) => {
-            eprintln!("MCII 启动失败: {err}");
-            return;
-        }
-    };
-    let test_url = match resolve_test_url(&origin) {
-        Ok(u) => u,
-        Err(err) => {
-            eprintln!("MCII 启动失败: {err}");
-            return;
-        }
-    };
     let client = match build_http_client() {
         Ok(c) => c,
         Err(err) => {
@@ -1440,15 +1447,21 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle();
             let data_dir = resolve_data_dir(handle).map_err(std::io::Error::other)?;
-            let initial_session = restore_session(&data_dir);
-            let initial_theme = restore_appearance(&data_dir);
             let initial_settings = restore_settings(&data_dir);
+            let (origin, env_origin_locked) =
+                resolve_origin_from_settings(&initial_settings).map_err(std::io::Error::other)?;
+            let test_url = resolve_test_url(&origin).map_err(std::io::Error::other)?;
+            let initial_session = restore_session_for(&data_dir, &origin);
+            let initial_theme = restore_appearance(&data_dir);
             tray::install(handle, &initial_settings.outbound_mode)?;
             let engine = Arc::new(Engine::new(data_dir.join("mihomo"), test_url.clone()));
             let proxy = Arc::new(ProxyManager::new(test_url.clone()));
+            let all_nodes = Arc::new(AllNodesManager::new());
 
             let app_state = AppState {
-                origin: origin.clone(),
+                origin,
+                custom_origin: Arc::new(std::sync::RwLock::new(None)),
+                env_origin_locked,
                 data_dir,
                 client: client.clone(),
                 session: Arc::new(Mutex::new(initial_session)),
@@ -1457,6 +1470,7 @@ pub fn run() {
                 engine: Arc::clone(&engine),
                 settings: Arc::new(Mutex::new(initial_settings)),
                 proxy: Arc::clone(&proxy),
+                all_nodes,
             };
             app.manage(app_state);
 
@@ -1584,7 +1598,20 @@ pub fn run() {
             mcii_app_version,
             mcii_update_mirrors,
             mcii_update_check,
-            mcii_update_install
+            mcii_update_install,
+            all_nodes::mcii_api_origin_info,
+            all_nodes::mcii_api_origin_set,
+            all_nodes::mcii_all_nodes_sync,
+            all_nodes::mcii_all_nodes_sync_cancel,
+            all_nodes::mcii_all_nodes_query,
+            all_nodes::mcii_all_nodes_pick_available,
+            all_nodes::mcii_all_nodes_test,
+            all_nodes::mcii_all_nodes_resolve_rows,
+            all_nodes::mcii_all_nodes_sync_results,
+            all_nodes::mcii_all_nodes_get_results,
+            all_nodes::mcii_all_nodes_clear_results,
+            profiles_local::mcii_local_composition_yaml,
+            profiles_local::mcii_pack_private_subscription
         ])
         .build(tauri::generate_context!())
         .expect("构建 Tauri 应用失败");

@@ -132,6 +132,49 @@ if (!window.mcii && window.__TAURI__?.core?.invoke) {
   api.pull = (id, etag, refresh) => invoke(commands.pull, { id, etag: etag ?? null, refresh: Boolean(refresh) });
   api.report = (id, input) => invoke(commands.report, { id, input });
   api.origin = () => invoke('mcii_origin');
+  api.apiOriginInfo = () => invoke('mcii_api_origin_info');
+  api.setApiOrigin = origin => invoke('mcii_api_origin_set', { origin: String(origin || '') });
+  api.allNodesSync = (force = false) => invoke('mcii_all_nodes_sync', { force: Boolean(force) });
+  api.allNodesSyncCancel = () => invoke('mcii_all_nodes_sync_cancel');
+  api.allNodesQuery = query => invoke('mcii_all_nodes_query', { query: query ?? null });
+  api.allNodesPickAvailable = (query, scope = 'filtered_all', pageRowKeys = null) =>
+    invoke('mcii_all_nodes_pick_available', {
+      query: query ?? null,
+      scope: String(scope || 'filtered_all'),
+      pageRowKeys: Array.isArray(pageRowKeys) ? pageRowKeys.map(String) : null
+    });
+  api.allNodesTest = ({ query = null, scope = 'page', rowKeys = null } = {}) =>
+    invoke('mcii_all_nodes_test', {
+      query: query ?? null,
+      scope: String(scope || 'page'),
+      rowKeys: Array.isArray(rowKeys) ? rowKeys.map(String) : null
+    });
+  api.allNodesResolveRows = rowKeys =>
+    invoke('mcii_all_nodes_resolve_rows', {
+      rowKeys: Array.isArray(rowKeys) ? rowKeys.map(String) : []
+    });
+  api.allNodesSyncLocalResults = (entries = []) =>
+    invoke('mcii_all_nodes_sync_results', {
+      entries: Array.isArray(entries) ? entries : []
+    });
+  api.allNodesGetResults = (nodeIds = null) =>
+    invoke('mcii_all_nodes_get_results', {
+      nodeIds: Array.isArray(nodeIds) ? nodeIds.map(String) : null
+    });
+  api.allNodesClearResults = () => invoke('mcii_all_nodes_clear_results');
+  api.localCompositionYaml = ({ profileId = 0, nodes = [] } = {}) =>
+    invoke('mcii_local_composition_yaml', {
+      profileId: Number(profileId) || 0,
+      nodes: Array.isArray(nodes) ? nodes : []
+    });
+  api.packPrivateSubscription = ({ title, profileId = 0, existingSubId = null, existingPackedSourceId = null, nodes = [] } = {}) =>
+    invoke('mcii_pack_private_subscription', {
+      title: String(title || ''),
+      profileId: Number(profileId) || 0,
+      existingSubId: existingSubId ? String(existingSubId) : null,
+      existingPackedSourceId: existingPackedSourceId ? String(existingPackedSourceId) : null,
+      nodes: Array.isArray(nodes) ? nodes : []
+    });
   api.bootstrap = () => invoke('mcii_bootstrap');
   api.sourceShares = id => invoke('mcii_source_shares_list', { id: String(id) });
   api.addSourceShare = (id, target) => invoke('mcii_source_shares_add', { id: String(id), target: String(target || '') });
@@ -216,6 +259,7 @@ if (!window.mcii && window.__TAURI__?.core?.invoke) {
   api.onProxyStats = callback => subscribe('mcii:proxy-stats', callback);
   api.onProxyNodeDelay = callback => subscribe('mcii:proxy-node-delay', callback);
   api.onTestNodeResult = callback => subscribe('mcii:test-node-result', callback);
+  api.onAllNodesSyncProgress = callback => subscribe('mcii:all-nodes-sync-progress', callback);
   api.onUpdateProgress = callback => subscribe('mcii:update-progress', callback);
 
   window.mcii = api;

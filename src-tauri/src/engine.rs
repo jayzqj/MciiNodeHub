@@ -48,10 +48,14 @@ pub struct TestResult {
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delay: Option<i64>,
+    #[serde(rename = "exitIp", skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<String>,
     #[serde(rename = "exitCountry", skip_serializing_if = "Option::is_none")]
     pub exit_country: Option<String>,
     #[serde(rename = "ipQuality", skip_serializing_if = "Option::is_none")]
     pub ip_quality: Option<IpQuality>,
+    #[serde(rename = "testedAt", skip_serializing_if = "Option::is_none")]
+    pub tested_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -455,7 +459,7 @@ impl Engine {
         F: Fn(usize, usize) + Send + Sync,
         R: Fn(TestResult) + Send + Sync,
     {
-        if nodes.is_empty() || nodes.len() > 50_000 {
+        if nodes.is_empty() || nodes.len() > 250_000 {
             return Err("请选择要测试的节点".to_string());
         }
         if !self.info().await.installed {
@@ -705,8 +709,10 @@ impl Engine {
                 id: batch[0].id.clone(),
                 outcome: "fail".to_string(),
                 delay: None,
+                exit_ip: None,
                 exit_country: None,
                 ip_quality: None,
+                tested_at: Some(now_ms()),
             };
             on_result(fail_res.clone());
             on_progress(completed_offset + 1, total);
@@ -903,7 +909,30 @@ fn classify_exit(data: &Value, supplemental: Option<&Value>) -> Option<IpQuality
     Some(IpQuality { network, quality_score })
 }
 
-async fn probe_ip_quality(client: &reqwest::Client) -> Option<(Option<String>, Option<IpQuality>)> {
+pub fn canonicalize_ip(raw: &str) -> Option<String> {
+    let ip: IpAddr = raw.trim().parse().ok()?;
+    match ip {
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                Some(v4.to_string())
+            } else {
+                Some(IpAddr::V6(v6).to_string())
+            }
+        }
+        IpAddr::V4(v4) => Some(v4.to_string()),
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn probe_ip_quality(
+    client: &reqwest::Client,
+) -> Option<(Option<String>, Option<String>, Option<IpQuality>)> {
     let data = probe_exit_json(client, "https://api.ipquery.io/?format=json").await?;
     let country = data
         .pointer("/location/country_code")
@@ -914,19 +943,55 @@ async fn probe_ip_quality(client: &reqwest::Client) -> Option<(Option<String>, O
                 && code.bytes().all(|letter| letter.is_ascii_uppercase())
         })
         .map(str::to_owned);
-    let ip = data.get("ip").and_then(Value::as_str).filter(|ip| ip.parse::<IpAddr>().is_ok());
-    let supplemental = match (ipquery_network(&data), ip) {
+    let raw_ip = data.get("ip").and_then(Value::as_str);
+    let canonical_ip = raw_ip.and_then(canonicalize_ip);
+    let supplemental = match (ipquery_network(&data), canonical_ip.as_deref()) {
         ("unknown", Some(ip)) => probe_exit_json(client, &format!("https://proxycheck.io/v3/{ip}"))
-            .await.and_then(|mut value| value.get_mut(ip).map(Value::take)),
+            .await
+            .and_then(|mut value| {
+                let target_key = if value.get(ip).is_some() {
+                    Some(ip)
+                } else {
+                    raw_ip.filter(|r| value.get(*r).is_some())
+                }?;
+                value.get_mut(target_key).map(Value::take)
+            }),
         _ => None,
     };
     let quality = classify_exit(&data, supplemental.as_ref());
-    Some((country, quality))
+    Some((country, canonical_ip, quality))
+}
+
+fn parse_exit_trace(trace: &str) -> (Option<String>, Option<String>) {
+    let mut country = None;
+    let mut ip = None;
+    for line in trace.lines() {
+        if country.is_none() {
+            if let Some(loc) = line.strip_prefix("loc=") {
+                let code = loc.trim();
+                if code.len() == 2
+                    && !matches!(code, "XX" | "ZZ")
+                    && code.bytes().all(|letter| letter.is_ascii_uppercase())
+                {
+                    country = Some(code.to_owned());
+                }
+            }
+        }
+        if ip.is_none() {
+            if let Some(raw_ip) = line.strip_prefix("ip=") {
+                ip = canonicalize_ip(raw_ip);
+            }
+        }
+        if country.is_some() && ip.is_some() {
+            break;
+        }
+    }
+    (country, ip)
 }
 
 #[cfg(test)]
 mod quality_tests {
-    use super::classify_exit;
+    use super::{canonicalize_ip, classify_exit, parse_exit_trace};
     use serde_json::json;
 
     #[test]
@@ -948,32 +1013,62 @@ mod quality_tests {
         let residential = classify_exit(&json!({}), Some(&fields)).unwrap();
         assert_eq!((residential.network, residential.quality_score), ("residential", None));
     }
+
+    #[test]
+    fn canonicalize_ip_normalizes_v4_v6_and_mapped() {
+        assert_eq!(canonicalize_ip(" 203.0.113.45 ").as_deref(), Some("203.0.113.45"));
+        assert_eq!(canonicalize_ip("::ffff:203.0.113.45").as_deref(), Some("203.0.113.45"));
+        assert_eq!(
+            canonicalize_ip("2001:0db8:0000:0000:0000:0000:0000:0001").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(canonicalize_ip("2001:db8::0001").as_deref(), Some("2001:db8::1"));
+        assert_eq!(canonicalize_ip("not-an-ip"), None);
+        assert_eq!(canonicalize_ip(""), None);
+    }
+
+    #[test]
+    fn parse_exit_trace_extracts_country_and_canonical_ip() {
+        let sample = "fl=1f1\nh=www.cloudflare.com\nip=::ffff:198.51.100.7\nloc=JP\n";
+        let (country, ip) = parse_exit_trace(sample);
+        assert_eq!(country.as_deref(), Some("JP"));
+        assert_eq!(ip.as_deref(), Some("198.51.100.7"));
+
+        let unknown = "ip=2001:0db8::0009\nloc=XX\n";
+        let (country2, ip2) = parse_exit_trace(unknown);
+        assert_eq!(country2, None);
+        assert_eq!(ip2.as_deref(), Some("2001:db8::9"));
+    }
 }
 
-async fn exit_country(client: &reqwest::Client) -> Option<String> {
-    let mut response = client
+async fn exit_trace(client: &reqwest::Client) -> (Option<String>, Option<String>) {
+    let response = match client
         .get("https://www.cloudflare.com/cdn-cgi/trace")
         .timeout(Duration::from_secs(3))
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
+    {
+        Ok(r) => match r.error_for_status() {
+            Ok(ok) => ok,
+            Err(_) => return (None, None),
+        },
+        Err(_) => return (None, None),
+    };
+    let mut response = response;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = match response.chunk().await {
+        Ok(c) => c,
+        Err(_) => return (None, None),
+    } {
         if body.len() + chunk.len() > 8192 {
-            return None;
+            return (None, None);
         }
         body.extend_from_slice(&chunk);
     }
-    let trace = std::str::from_utf8(&body).ok()?;
-    trace.lines().find_map(|line| {
-        let country = line.strip_prefix("loc=")?.trim();
-        (country.len() == 2
-            && country != "XX"
-            && country.bytes().all(|letter| letter.is_ascii_uppercase()))
-        .then(|| country.to_owned())
-    })
+    let Ok(trace) = std::str::from_utf8(&body) else {
+        return (None, None);
+    };
+    parse_exit_trace(trace)
 }
 
 fn node_client(port: u16, password: &str) -> Option<reqwest::Client> {
@@ -1000,8 +1095,10 @@ async fn measure_mihomo_delay(
         id: id.into(),
         outcome: "fail".into(),
         delay: None,
+        exit_ip: None,
         exit_country: None,
         ip_quality: None,
+        tested_at: None,
     };
     let encoded_url = utf8_percent_encode(test_url, NON_ALPHANUMERIC).to_string();
     let url = format!("{base}/proxies/mcii-{idx}/delay?timeout=5000&url={encoded_url}");
@@ -1017,6 +1114,7 @@ async fn measure_mihomo_delay(
         Err(error) if error.is_timeout() => result.outcome = "timeout".into(),
         _ => {}
     }
+    result.tested_at = Some(now_ms());
     result
 }
 
@@ -1031,10 +1129,13 @@ async fn measure_one(
         id: id.into(),
         outcome: "fail".into(),
         delay: None,
+        exit_ip: None,
         exit_country: None,
         ip_quality: None,
+        tested_at: None,
     };
     let Some(client) = node_client(port, password) else {
+        result.tested_at = Some(now_ms());
         return result;
     };
 
@@ -1044,9 +1145,13 @@ async fn measure_one(
         Ok(_) => {}
         Err(error) if error.is_timeout() => {
             result.outcome = "timeout".into();
+            result.tested_at = Some(now_ms());
             return result;
         }
-        Err(_) => return result,
+        Err(_) => {
+            result.tested_at = Some(now_ms());
+            return result;
+        }
     }
     let started = Instant::now();
     match client.head(test_url).send().await {
@@ -1054,20 +1159,25 @@ async fn measure_one(
             result.outcome = "pass".into();
             result.delay = Some(started.elapsed().as_millis().max(1) as i64);
             if detect_exit {
-                let (quality_pair, fallback_country) =
-                    tokio::join!(probe_ip_quality(&client), exit_country(&client));
-                if let Some((country, quality)) = quality_pair {
+                let (quality_pair, (trace_country, trace_ip)) =
+                    tokio::join!(probe_ip_quality(&client), exit_trace(&client));
+                if let Some((country, ip, quality)) = quality_pair {
                     result.exit_country = country;
+                    result.exit_ip = ip;
                     result.ip_quality = quality;
                 }
                 if result.exit_country.is_none() {
-                    result.exit_country = fallback_country;
+                    result.exit_country = trace_country;
+                }
+                if result.exit_ip.is_none() {
+                    result.exit_ip = trace_ip;
                 }
             }
         }
         Err(error) if error.is_timeout() => result.outcome = "timeout".into(),
         _ => {}
     }
+    result.tested_at = Some(now_ms());
     result
 }
 
