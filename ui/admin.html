@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>运维管理后台 · MCII 节点共享</title>
   <link rel="icon" href="/favicon.svg">
-  <link rel="stylesheet" href="/admin.css?v=107">
-  <script src="/icons.js?v=107" defer></script>
-  <script src="/flags.js?v=107" defer></script>
-  <script src="/admin.js?v=107" defer></script>
+  <link rel="stylesheet" href="/admin.css?v=108">
+  <script src="/icons.js?v=108" defer></script>
+  <script src="/flags.js?v=108" defer></script>
+  <script src="/admin.js?v=108" defer></script>
 </head>
 <body>
   <!-- 登录界面 -->
@@ -90,6 +90,10 @@
           <button type="button" class="adm-nav-item" data-admin-tab="settings">
             <span data-icon-slot="settings"></span>
             <span class="adm-nav-label">系统设置</span>
+          </button>
+          <button type="button" class="adm-nav-item" data-admin-tab="sync">
+            <span data-icon-slot="refresh"></span>
+            <span class="adm-nav-label">源站同步</span>
           </button>
         </div>
       </nav>
@@ -816,6 +820,266 @@
                   <textarea class="adm-textarea" name="relNotes" rows="4" placeholder="逐条列出本次更新亮点与修复内容…"></textarea>
                 </label>
               </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. 源站同步与企业微信通知 -->
+        <section class="adm-panel" data-admin-panel="sync" hidden>
+          <!-- 顶部运行态势与触发栏 -->
+          <div class="adm-card adm-sync-hero">
+            <div class="adm-sync-hero-status">
+              <div class="adm-sync-headline-row">
+                <span class="adm-sync-dot is-idle" id="sync-status-dot" aria-hidden="true"></span>
+                <h2 id="sync-hero-title">源站同步调度中心</h2>
+                <span class="adm-tag" id="sync-hero-badge">未启用</span>
+              </div>
+              <p class="adm-muted" id="sync-hero-summary">正在读取同步调度器状态与最近执行摘要…</p>
+            </div>
+            <div class="adm-sync-hero-actions">
+              <button type="button" class="adm-btn adm-btn-primary" id="sync-run-inc-btn">
+                <span data-icon-slot="play" id="sync-run-inc-icon"></span>
+                <span id="sync-run-inc-label">立即增量同步</span>
+              </button>
+              <button type="button" class="adm-btn adm-btn-ghost" id="sync-run-full-btn">
+                <span data-icon-slot="rotateCcw" id="sync-run-full-icon"></span>
+                <span id="sync-run-full-label">全量对账同步</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 4 张核心运行指标卡 -->
+          <div class="adm-kpi-grid-4">
+            <div class="adm-kpi-pro is-accent" id="sync-kpi-schedule-card">
+              <div class="adm-kpi-pro-head">
+                <span class="adm-kpi-label">定时调度状态</span>
+                <span class="adm-kpi-icon is-emerald" data-icon-slot="gauge"></span>
+              </div>
+              <strong id="sync-kpi-schedule">—</strong>
+              <small id="sync-kpi-schedule-sub">—</small>
+            </div>
+            <div class="adm-kpi-pro">
+              <div class="adm-kpi-pro-head">
+                <span class="adm-kpi-label">最近同步结果</span>
+                <span class="adm-kpi-icon is-blue" data-icon-slot="activity"></span>
+              </div>
+              <div class="adm-sync-kpi-val-row">
+                <strong id="sync-kpi-result">—</strong>
+                <span class="adm-tag" id="sync-kpi-result-badge" hidden></span>
+              </div>
+              <small id="sync-kpi-result-sub">—</small>
+            </div>
+            <div class="adm-kpi-pro">
+              <div class="adm-kpi-pro-head">
+                <span class="adm-kpi-label">来源变更概览</span>
+                <span class="adm-kpi-icon is-amber" data-icon-slot="layers"></span>
+              </div>
+              <strong id="sync-kpi-changes">—</strong>
+              <small id="sync-kpi-changes-sub">—</small>
+            </div>
+            <div class="adm-kpi-pro">
+              <div class="adm-kpi-pro-head">
+                <span class="adm-kpi-label">企业微信通知</span>
+                <span class="adm-kpi-icon is-violet" data-icon-slot="bolt"></span>
+              </div>
+              <strong id="sync-kpi-wecom">—</strong>
+              <small id="sync-kpi-wecom-sub">—</small>
+            </div>
+          </div>
+
+          <!-- 双栏配置表单 -->
+          <form id="admin-sync-form" class="adm-sync-form" autocomplete="off" novalidate>
+            <div class="adm-card adm-sync-save-bar">
+              <div>
+                <h3>调度策略与通知配置</h3>
+                <p class="adm-muted">保存后立即重排进程内定时器；所有 Token、Webhook 与 Secret 均采用 AES-256-GCM 加密存储。</p>
+              </div>
+              <button type="submit" class="adm-btn adm-btn-primary" id="admin-sync-save">
+                <span data-icon-slot="check"></span>
+                <span>保存同步与通知配置</span>
+              </button>
+            </div>
+
+            <div class="adm-sync-config-grid">
+              <!-- 左卡：上游源站与定时任务 -->
+              <div class="adm-card adm-sync-config-card">
+                <div class="adm-sync-card-head">
+                  <div class="adm-sync-card-title">
+                    <span class="adm-sync-card-icon is-emerald" data-icon-slot="globeUnknown"></span>
+                    <div>
+                      <h3>上游源站与定时任务</h3>
+                      <p class="adm-muted">增量拉取上游目录与节点测速评分，自动维护本地节点库。</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="adm-switch-row">
+                  <div>
+                    <strong>启用定时自动同步</strong>
+                    <p class="adm-muted">按设定周期自动对比上游目录版本，仅更新发生变更的来源。</p>
+                  </div>
+                  <button type="button" class="adm-switch" role="switch" aria-checked="false" data-switch="syncEnabled" aria-label="启用定时自动同步">
+                    <span class="adm-switch-track"><span class="adm-switch-thumb"></span></span>
+                  </button>
+                </div>
+
+                <label class="adm-field">
+                  <span>上游源站地址</span>
+                  <input class="adm-input" name="upstreamOrigin" type="url" maxlength="200" placeholder="https://proxy.mcii.cc">
+                </label>
+
+                <div class="adm-field">
+                  <div class="adm-sync-field-head">
+                    <span>源站登录 Token</span>
+                    <div class="adm-sync-secret-meta" id="sync-token-meta">
+                      <span class="adm-tag" id="sync-token-badge">未配置</span>
+                      <button type="button" class="adm-sync-clear-btn" id="sync-token-clear-btn" hidden>清空已存凭证</button>
+                    </div>
+                  </div>
+                  <input class="adm-input" name="upstreamToken" type="password" autocomplete="new-password" placeholder="粘贴上游站点 Bearer Token">
+                </div>
+
+                <div class="adm-form-grid">
+                  <label class="adm-field">
+                    <span>定时同步周期（小时，0.25–168）</span>
+                    <input class="adm-input" name="intervalHours" type="text" inputmode="decimal" value="6" placeholder="6">
+                  </label>
+                  <div class="adm-field">
+                    <span>节点详情拉取范围</span>
+                    <div class="adm-select" id="sync-details-mode" data-value="first"></div>
+                  </div>
+                </div>
+
+                <div class="adm-switch-row">
+                  <div>
+                    <strong>自动同步上下架状态</strong>
+                    <p class="adm-muted">上游消失的同步源自动下架，管理员手动强下架的来源不受影响。</p>
+                  </div>
+                  <button type="button" class="adm-switch" role="switch" aria-checked="true" data-switch="syncReconcile" aria-label="自动同步上下架状态">
+                    <span class="adm-switch-track"><span class="adm-switch-thumb"></span></span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 右卡：企业微信同步结果通知 -->
+              <div class="adm-card adm-sync-config-card">
+                <div class="adm-sync-card-head">
+                  <div class="adm-sync-card-title">
+                    <span class="adm-sync-card-icon is-violet" data-icon-slot="bolt"></span>
+                    <div>
+                      <h3>企业微信同步结果通知</h3>
+                      <p class="adm-muted">同步完成或异常时自动推送 Markdown 摘要至群机器人或自建应用。</p>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="adm-switch-row">
+                  <div>
+                    <strong>启用企业微信通知</strong>
+                    <p class="adm-muted">关闭后仅在后台保留执行记录，不触发对外消息推送。</p>
+                  </div>
+                  <button type="button" class="adm-switch" role="switch" aria-checked="false" data-switch="wecomEnabled" aria-label="启用企业微信通知">
+                    <span class="adm-switch-track"><span class="adm-switch-thumb"></span></span>
+                  </button>
+                </div>
+
+                <div class="adm-field">
+                  <span>通知触发时机</span>
+                  <div class="adm-select" id="wecom-notify-on" data-value="always"></div>
+                </div>
+
+                <div class="adm-field">
+                  <span>推送通道模式</span>
+                  <div class="adm-segmented adm-sync-mode-seg" id="wecom-mode-seg">
+                    <button type="button" class="adm-seg-btn is-active" data-wecom-mode="webhook">群机器人 Webhook</button>
+                    <button type="button" class="adm-seg-btn" data-wecom-mode="app">自建应用消息</button>
+                  </div>
+                </div>
+
+                <!-- 群机器人 Webhook 模式 -->
+                <div class="adm-sync-channel-box" id="wecom-webhook-fields">
+                  <div class="adm-field">
+                    <div class="adm-sync-field-head">
+                      <span>Webhook 地址</span>
+                      <div class="adm-sync-secret-meta">
+                        <span class="adm-tag" id="wecom-webhook-badge">未配置</span>
+                        <button type="button" class="adm-sync-clear-btn" id="wecom-webhook-clear-btn" hidden>清空已存地址</button>
+                      </div>
+                    </div>
+                    <input class="adm-input" name="wecomWebhookUrl" type="password" autocomplete="new-password" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...">
+                  </div>
+                  <p class="adm-muted">在企业微信群中添加「群机器人」即可复制 Webhook 地址，key 参数将加密保存。</p>
+                </div>
+
+                <!-- 自建应用消息模式 -->
+                <div class="adm-sync-channel-box" id="wecom-app-fields" hidden>
+                  <div class="adm-form-grid">
+                    <label class="adm-field">
+                      <span>企业 ID（corpId）</span>
+                      <input class="adm-input" name="wecomCorpId" maxlength="128" placeholder="wwxxxxxxxxxxxxxxxx">
+                    </label>
+                    <label class="adm-field">
+                      <span>应用 AgentId</span>
+                      <input class="adm-input" name="wecomAgentId" type="text" inputmode="numeric" maxlength="32" placeholder="1000002">
+                    </label>
+                  </div>
+                  <div class="adm-field">
+                    <div class="adm-sync-field-head">
+                      <span>应用 Secret</span>
+                      <div class="adm-sync-secret-meta">
+                        <span class="adm-tag" id="wecom-secret-badge">未配置</span>
+                        <button type="button" class="adm-sync-clear-btn" id="wecom-secret-clear-btn" hidden>清空已存密钥</button>
+                      </div>
+                    </div>
+                    <input class="adm-input" name="wecomSecret" type="password" autocomplete="new-password" placeholder="填写自建应用 Secret">
+                  </div>
+                  <div class="adm-form-grid">
+                    <label class="adm-field">
+                      <span>接收成员（toUser）</span>
+                      <input class="adm-input" name="wecomToUser" maxlength="200" value="@all" placeholder="@all">
+                    </label>
+                    <label class="adm-field">
+                      <span>API 网关地址（apiOrigin）</span>
+                      <input class="adm-input" name="wecomApiOrigin" type="url" maxlength="200" value="https://qyapi.weixin.qq.com" placeholder="https://qyapi.weixin.qq.com">
+                    </label>
+                  </div>
+                </div>
+
+                <div class="adm-sync-test-bar">
+                  <span class="adm-muted">使用当前表单草稿验证通道连通性（留空密钥自动沿用已存密文）</span>
+                  <button type="button" class="adm-btn adm-btn-ghost" id="sync-test-notify-btn">
+                    <span data-icon-slot="bolt"></span>
+                    <span id="sync-test-notify-label">发送测试通知</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+
+          <!-- 最近同步执行记录 -->
+          <div class="adm-card adm-table-card">
+            <div class="adm-sync-history-head">
+              <div>
+                <h3>最近同步执行记录</h3>
+                <p class="adm-muted">按时间倒序展示最近 20 次定时与手动同步结果、变更明细与推送回执。</p>
+              </div>
+              <span class="adm-tag" id="sync-history-count">0 条记录</span>
+            </div>
+            <div class="adm-table-scroll">
+              <table class="adm-table adm-sync-history-table">
+                <thead>
+                  <tr>
+                    <th>执行时间</th>
+                    <th>触发方式</th>
+                    <th>同步结果</th>
+                    <th>来源扫描与变更</th>
+                    <th>耗时</th>
+                    <th>企业微信通知</th>
+                    <th>备注 / 异常摘要</th>
+                  </tr>
+                </thead>
+                <tbody id="sync-history-tbody"></tbody>
+              </table>
             </div>
           </div>
         </section>

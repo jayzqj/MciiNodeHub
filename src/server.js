@@ -22,6 +22,7 @@ import { isSmtpReady, normalizeSmtpSettings, sendSmtpMail } from './mailer.js';
 import { detectExportFormat, renderV2raySubscription } from './export-v2ray.js';
 import { cleanEmail, checkPasswordPolicy, createAuthHandlers, verifyEmailCode } from './auth-routes.js';
 import { createAdminHandlers } from './admin-routes.js';
+import { createUpstreamSyncService } from './upstream-sync.js';
 import {
   buildDownloadSources,
   downloadReleaseAssetToLocal,
@@ -810,6 +811,11 @@ export async function startServer(options={}) {
         sourceNodeCache.delete(k);
       }
     }
+  }
+
+  function clearSourceNodeCache() {
+    sourceNodeCache.clear();
+    sourceNodeCacheBytes = 0;
   }
 
   async function loadParsedSourceNodes(sourceId, version, rawBody, exitRegions) {
@@ -1726,12 +1732,28 @@ export async function startServer(options={}) {
     return rows;
   }
 
+  const effectiveDbUrl=options.databaseUrl ?? process.env.MCII_DATABASE_URL ?? 'postgresql://mcii:mcii-local-db-password@127.0.0.1:55432/mcii';
+  const effectiveRedisUrl=options.redisUrl ?? process.env.MCII_REDIS_URL ?? 'redis://127.0.0.1:56379';
+  const upstreamSync=createUpstreamSyncService({
+    db,
+    dataKey,
+    databaseUrl:effectiveDbUrl,
+    redisUrl:effectiveRedisUrl,
+    cachePrefix:prefix,
+    loadSiteName:async()=>(await loadSiteSettings()).siteName || 'MCII 节点共享',
+    invalidateAll:async()=>{
+      clearSourceNodeCache();
+      await invalidate();
+    },
+    allowLocalOrigin:Boolean(options.allowLocalUpstreamSync)
+  });
+
   const adminHandler=createAdminHandlers({
     db,dataKey,cache,key,handleOAuth,oauthOrigin,bodyOf,send,publicStats,loadSmtpConfig,loadSiteSettings,
     loadClientRelease,normalizeClientRelease,saveClientRelease,buildReleasePayload,
     syncGithubReleaseNow,streamUploadBinary,uploadToR2,resolveDesktopBinary,localBinaryMeta,
     loadParsedSourceNodes,loadCurrentSourcesForSubscription,loadProfile,unpackSourceBody,
-    invalidateSiteSettings,sendMail,passwordBytes,forceRefreshSource,invalidate
+    invalidateSiteSettings,sendMail,passwordBytes,forceRefreshSource,invalidate,upstreamSync
   });
 
   async function handle(req,res) {
@@ -2951,7 +2973,11 @@ export async function startServer(options={}) {
     runSchedulerTick().catch(err=>console.error('Scheduler tick failed:',err?.message || err));
   },60000) : null;
   schedulerTimer?.unref?.();
-  return { url:`http://${host}:${http.address().port}`, db, runSchedulerTick, async close() {
+  if (enableScheduler) {
+    await upstreamSync.startScheduler().catch(err=>console.error('Upstream sync scheduler failed:',err?.message || err));
+  }
+  return { url:`http://${host}:${http.address().port}`, db, upstreamSync, runSchedulerTick, async close() {
+    upstreamSync.stopScheduler();
     if (schedulerTimer) clearInterval(schedulerTimer);
     await new Promise(resolve=>http.close(resolve));
     await Promise.allSettled([cache.close(),db.end()]);

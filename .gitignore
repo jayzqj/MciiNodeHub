@@ -6,5 +6,7 @@ playwright-report/
 test-results/
 dist-release/
 data/releases/
+data/sync-cache/
+sync-cache/
 src-tauri/target/
 docs/Gemini-提示词.md

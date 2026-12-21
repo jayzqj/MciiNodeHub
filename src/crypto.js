@@ -139,6 +139,15 @@ export function sealAppSecrets(key, obj) {
   if (typeof clone.password === 'string' && clone.password && !isSealedText(clone.password)) {
     clone.password = sealText(key, PURPOSES.appSecret, clone.password);
   }
+  if (typeof clone.upstreamToken === 'string' && clone.upstreamToken && !isSealedText(clone.upstreamToken)) {
+    clone.upstreamToken = sealText(key, PURPOSES.appSecret, clone.upstreamToken);
+  }
+  if (typeof clone.wecom?.webhookUrl === 'string' && clone.wecom.webhookUrl && !isSealedText(clone.wecom.webhookUrl)) {
+    clone.wecom.webhookUrl = sealText(key, PURPOSES.appSecret, clone.wecom.webhookUrl);
+  }
+  if (typeof clone.wecom?.secret === 'string' && clone.wecom.secret && !isSealedText(clone.wecom.secret)) {
+    clone.wecom.secret = sealText(key, PURPOSES.appSecret, clone.wecom.secret);
+  }
   return clone;
 }
 
@@ -154,6 +163,15 @@ export function unsealAppSecrets(key, obj) {
   if (typeof clone.password === 'string' && isSealedText(clone.password)) {
     clone.password = unsealText(key, PURPOSES.appSecret, clone.password);
   }
+  if (typeof clone.upstreamToken === 'string' && isSealedText(clone.upstreamToken)) {
+    clone.upstreamToken = unsealText(key, PURPOSES.appSecret, clone.upstreamToken);
+  }
+  if (typeof clone.wecom?.webhookUrl === 'string' && isSealedText(clone.wecom.webhookUrl)) {
+    clone.wecom.webhookUrl = unsealText(key, PURPOSES.appSecret, clone.wecom.webhookUrl);
+  }
+  if (typeof clone.wecom?.secret === 'string' && isSealedText(clone.wecom.secret)) {
+    clone.wecom.secret = unsealText(key, PURPOSES.appSecret, clone.wecom.secret);
+  }
   return clone;
 }
 
@@ -164,10 +182,11 @@ export function unsealLegacyText(key, purpose, value) {
 export async function ensureEncryption(db, key) {
   const encryptedUrls = await db.query("SELECT id, upstream_url FROM sources WHERE upstream_url LIKE 'enc1:%' LIMIT 1");
   const encryptedBodies = await db.query("SELECT id, body FROM sources WHERE octet_length(body) >= 5 AND substring(body from 1 for 5) = decode('454e43313a','hex') LIMIT 1");
-  const settingsRows = await db.query("SELECT key, value FROM app_settings WHERE key IN ('oauth_providers','smtp_settings')");
+  const settingsRows = await db.query("SELECT key, value FROM app_settings WHERE key IN ('oauth_providers','smtp_settings','upstream_sync')");
   const hasSecretCipher = settingsRows.rows.some(r => {
     const v = r.value || {};
-    return isSealedText(v.github?.clientSecret) || isSealedText(v.linuxdo?.clientSecret) || isSealedText(v.password);
+    return isSealedText(v.github?.clientSecret) || isSealedText(v.linuxdo?.clientSecret) || isSealedText(v.password)
+      || isSealedText(v.upstreamToken) || isSealedText(v.wecom?.webhookUrl) || isSealedText(v.wecom?.secret);
   });
 
   if (!key) {

@@ -14,7 +14,8 @@
     users: '用户管理',
     sources: '来源管理',
     subscriptions: '订阅管理',
-    settings: '系统设置'
+    settings: '系统设置',
+    sync: '源站同步'
   };
 
   const state = {
@@ -29,6 +30,13 @@
     sourcePrivacy: 'all',
     subActivity: 'all',
     distMode: 'server',
+    wecomMode: 'webhook',
+    syncData: null,
+    syncPollTimer: null,
+    syncWasRunning: false,
+    syncReqSeq: 0,
+    syncPollFailures: 0,
+    syncClearFlags: { token: false, webhook: false, secret: false },
     mailPreviewPurpose: 'register',
     reasons: [],
     switches: {},
@@ -1539,6 +1547,686 @@
     };
   }
 
+  // Upstream Sync & WeCom Notification Panel
+  const SYNC_STATUS_META = {
+    idle: { label: '尚未执行', cls: '' },
+    running: { label: '同步中', cls: 'is-info' },
+    ok: { label: '成功', cls: 'is-ok' },
+    partial_failure: { label: '部分失败', cls: 'is-warn' },
+    auth_expired: { label: '凭证失效', cls: 'is-danger' },
+    rate_limited: { label: '触发限流', cls: 'is-warn' },
+    error: { label: '执行异常', cls: 'is-danger' }
+  };
+
+  const NOTIFY_STATUS_META = {
+    sent: { label: '已送达', cls: 'is-ok' },
+    failed: { label: '推送失败', cls: 'is-danger' },
+    skipped: { label: '已跳过', cls: '' }
+  };
+
+  function fmtDurationMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n < 1000) return `${Math.round(n)} ms`;
+    const sec = n / 1000;
+    if (sec < 60) return `${sec.toFixed(1)}s`;
+    const mins = Math.floor(sec / 60);
+    const rem = Math.round(sec % 60);
+    return `${mins}m ${rem}s`;
+  }
+
+  function fmtHoursInterval(hours) {
+    const n = Number(hours);
+    if (!Number.isFinite(n) || n <= 0) return '未设置';
+    const clean = Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
+    return `每 ${clean} 小时`;
+  }
+
+  const SYNC_POLL_INTERVAL_MS = 2500;
+  const SYNC_POLL_MAX_RETRIES = 4;
+  const SYNC_POLL_BACKOFF_MS = [4000, 6000, 8000, 10000];
+
+  function isSyncPanelActive() {
+    return state.tab === 'sync' && !$('admin-shell').hidden;
+  }
+
+  function stopSyncPolling() {
+    if (state.syncPollTimer) {
+      clearTimeout(state.syncPollTimer);
+      state.syncPollTimer = null;
+    }
+  }
+
+  function scheduleSyncPolling(delayMs = SYNC_POLL_INTERVAL_MS) {
+    stopSyncPolling();
+    if (!isSyncPanelActive()) return;
+    const scheduledSeq = state.syncReqSeq;
+    state.syncPollTimer = setTimeout(async () => {
+      state.syncPollTimer = null;
+      if (!isSyncPanelActive() || scheduledSeq !== state.syncReqSeq) return;
+      try {
+        await loadUpstreamSync(false);
+      } catch (err) {
+        if (!isSyncPanelActive()) return;
+        const isAuthErr = err?.status === 401 || err?.status === 403;
+        if (!isAuthErr && state.syncWasRunning && state.syncPollFailures < SYNC_POLL_MAX_RETRIES) {
+          const retryIdx = state.syncPollFailures;
+          state.syncPollFailures += 1;
+          const nextDelay = SYNC_POLL_BACKOFF_MS[retryIdx] || 10000;
+          if (retryIdx === 0) {
+            toast(`同步状态轮询暂时异常，${Math.round(nextDelay / 1000)} 秒后自动重试…`, true);
+          }
+          scheduleSyncPolling(nextDelay);
+          return;
+        }
+        stopSyncPolling();
+        state.syncWasRunning = false;
+        state.syncPollFailures = 0;
+        const incBtn = $('sync-run-inc-btn');
+        const fullBtn = $('sync-run-full-btn');
+        const incIcon = $('sync-run-inc-icon');
+        const incLabel = $('sync-run-inc-label');
+        const heroSummary = $('sync-hero-summary');
+        const heroBadge = $('sync-hero-badge');
+        const dot = $('sync-status-dot');
+        if (incBtn) { incBtn.disabled = false; incBtn.classList.remove('is-loading'); }
+        if (fullBtn) fullBtn.disabled = false;
+        if (incIcon) incIcon.replaceChildren(icons.createIcon('play'));
+        if (incLabel) incLabel.textContent = '立即增量同步';
+        if (dot) dot.className = 'adm-sync-dot is-warn';
+        if (heroBadge) {
+          heroBadge.className = 'adm-tag is-warn';
+          heroBadge.textContent = '状态轮询中断';
+        }
+        if (heroSummary) {
+          heroSummary.textContent = '同步状态连续轮询失败，请点击右上角刷新按钮重新获取最新状态。';
+        }
+        toast(err?.message || '同步状态轮询失败，请手动刷新查看结果', true);
+      }
+    }, delayMs);
+  }
+
+  function syncWecomModeUi() {
+    const mode = state.wecomMode === 'app' ? 'app' : 'webhook';
+    document.querySelectorAll('#wecom-mode-seg [data-wecom-mode]').forEach(btn => {
+      btn.classList.toggle('is-active', btn.dataset.wecomMode === mode);
+    });
+    const whBox = $('wecom-webhook-fields');
+    const appBox = $('wecom-app-fields');
+    if (whBox) whBox.hidden = mode !== 'webhook';
+    if (appBox) appBox.hidden = mode !== 'app';
+  }
+
+  function renderSecretFieldMeta({ badgeId, clearBtnId, inputEl, hasSecret, masked, flagKey, emptyPlaceholder, savedPlaceholder, clearLabel }) {
+    const badge = $(badgeId);
+    const clearBtn = $(clearBtnId);
+    const armed = Boolean(state.syncClearFlags[flagKey]);
+    if (badge) {
+      badge.className = 'adm-tag';
+      badge.replaceChildren();
+      if (armed && hasSecret) {
+        badge.classList.add('is-danger');
+        badge.textContent = '保存后将清空';
+      } else if (hasSecret) {
+        badge.classList.add('is-ok');
+        badge.append(icons.createIcon('lock'), document.createTextNode(`已保存：${masked || '已加密'}`));
+      } else {
+        badge.textContent = '未配置';
+      }
+    }
+    if (clearBtn) {
+      clearBtn.hidden = !hasSecret;
+      clearBtn.classList.toggle('is-armed', armed);
+      clearBtn.textContent = armed ? '撤销清空' : clearLabel;
+    }
+    if (inputEl) {
+      inputEl.placeholder = hasSecret && !armed ? savedPlaceholder : emptyPlaceholder;
+    }
+  }
+
+  function hydrateSyncForm(cfg = {}) {
+    const form = $('admin-sync-form');
+    if (!form) return;
+    const f = form.elements;
+    const wecom = cfg.wecom || {};
+    state.syncClearFlags = { token: false, webhook: false, secret: false };
+
+    setSwitch('syncEnabled', Boolean(cfg.enabled));
+    f.upstreamOrigin.value = cfg.upstreamOrigin || 'https://proxy.mcii.cc';
+    f.upstreamToken.value = '';
+    f.intervalHours.value = cfg.intervalHours !== undefined && cfg.intervalHours !== null ? String(cfg.intervalHours) : '6';
+    selectInstances.get('sync-details-mode')?.setValue(cfg.detailsMode || 'first');
+    setSwitch('syncReconcile', cfg.reconcileCatalog !== false);
+
+    setSwitch('wecomEnabled', Boolean(wecom.enabled));
+    selectInstances.get('wecom-notify-on')?.setValue(wecom.notifyOn || 'always');
+    state.wecomMode = wecom.mode === 'app' ? 'app' : 'webhook';
+    f.wecomWebhookUrl.value = '';
+    f.wecomCorpId.value = wecom.corpId || '';
+    f.wecomAgentId.value = wecom.agentId !== undefined && wecom.agentId !== null ? String(wecom.agentId) : '';
+    f.wecomSecret.value = '';
+    f.wecomToUser.value = wecom.toUser || '@all';
+    f.wecomApiOrigin.value = wecom.apiOrigin || 'https://qyapi.weixin.qq.com';
+
+    renderSecretFieldMeta({
+      badgeId: 'sync-token-badge',
+      clearBtnId: 'sync-token-clear-btn',
+      inputEl: f.upstreamToken,
+      hasSecret: Boolean(cfg.hasToken),
+      masked: cfg.tokenMasked,
+      flagKey: 'token',
+      emptyPlaceholder: '粘贴上游站点 Bearer Token',
+      savedPlaceholder: '留空保持现有凭证不变',
+      clearLabel: '清空已存凭证'
+    });
+    renderSecretFieldMeta({
+      badgeId: 'wecom-webhook-badge',
+      clearBtnId: 'wecom-webhook-clear-btn',
+      inputEl: f.wecomWebhookUrl,
+      hasSecret: Boolean(wecom.hasWebhook),
+      masked: wecom.webhookMasked,
+      flagKey: 'webhook',
+      emptyPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+      savedPlaceholder: '留空保持现有 Webhook 不变',
+      clearLabel: '清空已存地址'
+    });
+    renderSecretFieldMeta({
+      badgeId: 'wecom-secret-badge',
+      clearBtnId: 'wecom-secret-clear-btn',
+      inputEl: f.wecomSecret,
+      hasSecret: Boolean(wecom.hasSecret),
+      masked: wecom.secretMasked,
+      flagKey: 'secret',
+      emptyPlaceholder: '填写自建应用 Secret',
+      savedPlaceholder: '留空保持现有 Secret 不变',
+      clearLabel: '清空已存密钥'
+    });
+    syncWecomModeUi();
+  }
+
+  function buildMetricChip(label, value, extraCls = '') {
+    const chip = document.createElement('span');
+    chip.className = `adm-sync-metric-chip${extraCls ? ` ${extraCls}` : ''}`;
+    chip.append(document.createTextNode(`${label} `));
+    const strong = document.createElement('strong');
+    strong.textContent = String(value);
+    chip.append(strong);
+    return chip;
+  }
+
+  function renderSyncHistory(history = []) {
+    const tbody = $('sync-history-tbody');
+    const countEl = $('sync-history-count');
+    if (!tbody) return;
+    const rows = Array.isArray(history) ? history : [];
+    if (countEl) countEl.textContent = `${rows.length} 条记录`;
+    tbody.replaceChildren();
+
+    if (!rows.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7;
+      const empty = document.createElement('div');
+      empty.className = 'adm-sync-empty-state';
+      const title = document.createElement('strong');
+      title.textContent = '暂无同步执行记录';
+      const desc = document.createElement('p');
+      desc.className = 'adm-muted';
+      desc.textContent = '配置上游源站 Token 并保存后，可点击右上角「立即增量同步」运行首次同步。';
+      empty.append(title, desc);
+      td.append(empty);
+      tr.append(td);
+      tbody.append(tr);
+      return;
+    }
+
+    for (const item of rows) {
+      const tr = document.createElement('tr');
+
+      // 1. 执行时间
+      const tdTime = document.createElement('td');
+      const timeWrap = document.createElement('div');
+      timeWrap.className = 'adm-cell-main';
+      const startText = fmtDate(item.startedAt || item.finishedAt);
+      const endText = item.finishedAt ? fmtDate(item.finishedAt) : '';
+      const startEl = document.createElement('span');
+      startEl.className = 'adm-mono';
+      startEl.textContent = startText;
+      timeWrap.append(startEl);
+      if (endText && endText !== startText) {
+        const endEl = document.createElement('small');
+        endEl.className = 'adm-muted';
+        endEl.textContent = `完成于 ${endText}`;
+        timeWrap.append(endEl);
+      }
+      tdTime.append(timeWrap);
+
+      // 2. 触发方式
+      const tdTrig = document.createElement('td');
+      const trigTag = document.createElement('span');
+      trigTag.className = `adm-tag${item.trigger === 'manual' ? ' is-info' : ''}`;
+      trigTag.textContent = item.trigger === 'manual' ? '手动触发' : (item.trigger === 'schedule' ? '定时调度' : '—');
+      tdTrig.append(trigTag);
+
+      // 3. 同步结果
+      const tdStatus = document.createElement('td');
+      const stMeta = SYNC_STATUS_META[item.status] || { label: String(item.status || '未知'), cls: '' };
+      const stTag = document.createElement('span');
+      stTag.className = `adm-tag${stMeta.cls ? ` ${stMeta.cls}` : ''}`;
+      stTag.textContent = stMeta.label;
+      tdStatus.append(stTag);
+
+      // 4. 来源扫描与变更
+      const tdMetrics = document.createElement('td');
+      const mWrap = document.createElement('div');
+      mWrap.className = 'adm-sync-metrics';
+      const total = Number(item.sourcesTotal ?? 0);
+      const changed = Number(item.sourcesChanged ?? 0);
+      const imported = Number(item.importedCount ?? 0);
+      const disabled = Number(item.reconciledDisabled ?? 0);
+      const restored = Number(item.reconciledRestored ?? 0);
+      const failed = Number(item.sourcesFailed ?? 0);
+      mWrap.append(
+        buildMetricChip('扫描', total),
+        buildMetricChip('入库', imported, imported > 0 ? 'is-ok' : '')
+      );
+      if (changed > 0 && changed !== imported) mWrap.append(buildMetricChip('变更', changed));
+      if (restored > 0) mWrap.append(buildMetricChip('恢复', `+${restored}`, 'is-ok'));
+      if (disabled > 0) mWrap.append(buildMetricChip('下架', `-${disabled}`, 'is-warn'));
+      if (failed > 0) mWrap.append(buildMetricChip('失败', failed, 'is-danger'));
+      tdMetrics.append(mWrap);
+
+      // 5. 耗时
+      const tdDur = document.createElement('td');
+      tdDur.className = 'adm-mono';
+      tdDur.textContent = item.status === 'running' ? '执行中…' : fmtDurationMs(item.durationMs);
+
+      // 6. 企业微信通知
+      const tdNotify = document.createElement('td');
+      const nMeta = NOTIFY_STATUS_META[item.notifyStatus];
+      const nTag = document.createElement('span');
+      nTag.className = `adm-tag${nMeta?.cls ? ` ${nMeta.cls}` : ''}`;
+      nTag.textContent = nMeta ? nMeta.label : '—';
+      if (item.notifyError) nTag.dataset.tip = `推送异常：${item.notifyError}`;
+      tdNotify.append(nTag);
+
+      // 7. 备注 / 异常摘要
+      const tdNote = document.createElement('td');
+      const noteEl = document.createElement('div');
+      const errText = item.error || item.notifyError || '';
+      noteEl.className = `adm-sync-note${errText ? ' is-err' : ''}`;
+      if (errText) {
+        noteEl.textContent = errText;
+        noteEl.dataset.tip = errText;
+      } else {
+        noteEl.textContent = item.status === 'running' ? '任务正在后台执行' : '正常完成';
+      }
+      tdNote.append(noteEl);
+
+      tr.append(tdTime, tdTrig, tdStatus, tdMetrics, tdDur, tdNotify, tdNote);
+      tbody.append(tr);
+    }
+  }
+
+  function renderSyncRuntimeAndKpis(data) {
+    const cfg = data?.config || {};
+    const rt = data?.runtime || {};
+    const history = Array.isArray(data?.history) ? data.history : [];
+    const latest = history[0] || null;
+    const running = Boolean(rt.running);
+    const wecom = cfg.wecom || {};
+
+    // Hero status dot, badge & summary
+    const dot = $('sync-status-dot');
+    const heroBadge = $('sync-hero-badge');
+    const heroSummary = $('sync-hero-summary');
+    const lastMeta = SYNC_STATUS_META[rt.lastStatus] || SYNC_STATUS_META.idle;
+
+    if (dot) {
+      dot.className = 'adm-sync-dot';
+      if (running) dot.classList.add('is-running');
+      else if (['auth_expired', 'error'].includes(rt.lastStatus)) dot.classList.add('is-danger');
+      else if (['partial_failure', 'rate_limited'].includes(rt.lastStatus)) dot.classList.add('is-warn');
+      else if (cfg.enabled) dot.classList.add('is-active');
+    }
+    if (heroBadge) {
+      heroBadge.className = 'adm-tag';
+      if (running) {
+        heroBadge.classList.add('is-info');
+        heroBadge.textContent = '同步执行中';
+      } else if (cfg.enabled) {
+        heroBadge.classList.add('is-ok');
+        heroBadge.textContent = `定时调度已开启 · ${fmtHoursInterval(cfg.intervalHours)}`;
+      } else {
+        heroBadge.textContent = '定时调度已暂停';
+      }
+    }
+    if (heroSummary) {
+      if (running) {
+        const trigText = rt.lastTrigger === 'manual' ? '手动同步' : '定时同步';
+        heroSummary.textContent = `正在后台执行${trigText}（开始于 ${fmtDate(rt.startedAt)}），页面每 2.5 秒自动刷新进度…`;
+      } else if (rt.lastError) {
+        heroSummary.textContent = `最近尝试于 ${fmtDate(rt.lastAttemptAt)} 出现异常：${rt.lastError}`;
+      } else if (rt.lastSyncedAt) {
+        const nextText = cfg.enabled && rt.nextRunAt ? ` · 下次定时执行 ${fmtDate(rt.nextRunAt)}` : '';
+        heroSummary.textContent = `最近同步完成于 ${fmtDate(rt.lastSyncedAt)}（${lastMeta.label}）${nextText}`;
+      } else {
+        heroSummary.textContent = cfg.hasToken
+          ? '尚未执行过源站同步，可点击右侧按钮手动触发或开启定时调度。'
+          : '请先在下方填写上游源站登录 Token 并保存，再触发首次同步。';
+      }
+    }
+
+    // Action buttons running state
+    const incBtn = $('sync-run-inc-btn');
+    const fullBtn = $('sync-run-full-btn');
+    const incIcon = $('sync-run-inc-icon');
+    const incLabel = $('sync-run-inc-label');
+    if (incBtn) {
+      incBtn.disabled = running;
+      incBtn.classList.toggle('is-loading', running);
+    }
+    if (fullBtn) fullBtn.disabled = running;
+    if (incIcon) incIcon.replaceChildren(icons.createIcon(running ? 'refresh' : 'play'));
+    if (incLabel) incLabel.textContent = running ? '同步执行中…' : '立即增量同步';
+
+    // KPI 1: 定时调度状态
+    const kpiSchedCard = $('sync-kpi-schedule-card');
+    if (kpiSchedCard) kpiSchedCard.classList.toggle('is-accent', Boolean(cfg.enabled || running));
+    $('sync-kpi-schedule').textContent = cfg.enabled ? `已开启 · ${fmtHoursInterval(cfg.intervalHours)}` : '已暂停';
+    $('sync-kpi-schedule-sub').textContent = cfg.enabled
+      ? (rt.nextRunAt ? `下次预计执行：${fmtDate(rt.nextRunAt)}` : '等待排期中')
+      : '仅响应手动同步请求';
+
+    // KPI 2: 最近同步结果
+    const resStatusKey = running ? 'running' : (rt.lastStatus || 'idle');
+    const resMeta = SYNC_STATUS_META[resStatusKey] || SYNC_STATUS_META.idle;
+    $('sync-kpi-result').textContent = resMeta.label;
+    const resBadge = $('sync-kpi-result-badge');
+    if (resBadge) {
+      if (rt.lastTrigger) {
+        resBadge.hidden = false;
+        resBadge.className = `adm-tag${resMeta.cls ? ` ${resMeta.cls}` : ''}`;
+        resBadge.textContent = rt.lastTrigger === 'manual' ? '手动' : '定时';
+      } else {
+        resBadge.hidden = true;
+      }
+    }
+    if (running) {
+      $('sync-kpi-result-sub').textContent = `已于 ${fmtDate(rt.startedAt)} 启动`;
+    } else if (latest) {
+      $('sync-kpi-result-sub').textContent = `${fmtDate(latest.finishedAt || rt.lastAttemptAt)} · 耗时 ${fmtDurationMs(latest.durationMs)}`;
+    } else if (rt.lastAttemptAt) {
+      $('sync-kpi-result-sub').textContent = `尝试于 ${fmtDate(rt.lastAttemptAt)}`;
+    } else {
+      $('sync-kpi-result-sub').textContent = '暂无历史执行记录';
+    }
+
+    // KPI 3: 来源变更概览
+    if (latest) {
+      const scanned = Number(latest.sourcesTotal ?? 0);
+      const imported = Number(latest.importedCount ?? 0);
+      const disabled = Number(latest.reconciledDisabled ?? 0);
+      const restored = Number(latest.reconciledRestored ?? 0);
+      const failed = Number(latest.sourcesFailed ?? 0);
+      $('sync-kpi-changes').textContent = `${scanned} 源 / 入库 ${imported}`;
+      const subParts = [`变更 ${Number(latest.sourcesChanged ?? 0)}`];
+      if (disabled || restored) subParts.push(`下架 ${disabled} / 恢复 ${restored}`);
+      if (failed) subParts.push(`失败 ${failed}`);
+      $('sync-kpi-changes-sub').textContent = subParts.join(' · ');
+    } else {
+      $('sync-kpi-changes').textContent = '—';
+      $('sync-kpi-changes-sub').textContent = '首次同步完成后展示来源变更统计';
+    }
+
+    // KPI 4: 企业微信通知
+    const modeLabel = wecom.mode === 'app' ? '自建应用' : '群机器人';
+    $('sync-kpi-wecom').textContent = wecom.enabled ? `已启用 · ${modeLabel}` : '未启用';
+    const nMeta = NOTIFY_STATUS_META[rt.lastNotifyStatus];
+    const neverRan = !history.length && (!rt.lastStatus || rt.lastStatus === 'idle');
+    if (rt.lastNotifyError) {
+      $('sync-kpi-wecom-sub').textContent = `最近推送失败：${rt.lastNotifyError}`;
+    } else if (neverRan) {
+      $('sync-kpi-wecom-sub').textContent = wecom.enabled ? '等待下次同步结果触发' : '开启后同步完成自动推送消息';
+    } else if ((rt.lastNotifyStatus === 'sent' || rt.lastNotifyStatus === 'failed') && rt.lastNotifyAt) {
+      $('sync-kpi-wecom-sub').textContent = `最近${nMeta.label} · ${fmtDate(rt.lastNotifyAt)}`;
+    } else if (rt.lastNotifyStatus === 'skipped') {
+      $('sync-kpi-wecom-sub').textContent = '最近同步未触发推送（已跳过）';
+    } else if (nMeta) {
+      $('sync-kpi-wecom-sub').textContent = `最近推送状态：${nMeta.label}`;
+    } else {
+      $('sync-kpi-wecom-sub').textContent = wecom.enabled ? '等待下次同步结果触发' : '开启后同步完成自动推送消息';
+    }
+
+    renderSyncHistory(history);
+  }
+
+  function buildWecomDraftPayload() {
+    const f = $('admin-sync-form').elements;
+    return {
+      enabled: getSwitch('wecomEnabled'),
+      notifyOn: getSelectValue('wecom-notify-on', 'always'),
+      mode: state.wecomMode === 'app' ? 'app' : 'webhook',
+      webhookUrl: f.wecomWebhookUrl.value.trim(),
+      clearWebhook: Boolean(state.syncClearFlags.webhook),
+      corpId: f.wecomCorpId.value.trim(),
+      agentId: f.wecomAgentId.value.trim(),
+      secret: f.wecomSecret.value.trim(),
+      clearSecret: Boolean(state.syncClearFlags.secret),
+      toUser: f.wecomToUser.value.trim() || '@all',
+      apiOrigin: f.wecomApiOrigin.value.trim() || 'https://qyapi.weixin.qq.com'
+    };
+  }
+
+  async function loadUpstreamSync(hydrateForm = true) {
+    const reqSeq = ++state.syncReqSeq;
+    let data;
+    try {
+      data = await request('/api/admin/upstream-sync');
+    } catch (err) {
+      if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return false;
+      throw err;
+    }
+    if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return false;
+
+    state.syncPollFailures = 0;
+    const prevRunning = state.syncWasRunning;
+    state.syncData = data;
+    if (hydrateForm) hydrateSyncForm(data.config || {});
+    renderSyncRuntimeAndKpis(data);
+
+    const nowRunning = Boolean(data?.runtime?.running);
+    state.syncWasRunning = nowRunning;
+    if (nowRunning && isSyncPanelActive()) {
+      scheduleSyncPolling();
+    } else {
+      stopSyncPolling();
+      if (prevRunning && !nowRunning && isSyncPanelActive()) {
+        const st = data?.runtime?.lastStatus;
+        const latest = data?.history?.[0];
+        if (st === 'ok') {
+          const suffix = latest ? `（扫描 ${latest.sourcesTotal} 源，入库 ${latest.importedCount} 源）` : '';
+          toast(`源站同步已完成${suffix}`);
+        } else if (st === 'partial_failure') {
+          toast('源站同步已完成，但部分来源拉取失败', true);
+        } else if (st === 'auth_expired') {
+          toast('上游源站登录凭证已失效，请更新 Token', true);
+        } else if (st === 'rate_limited') {
+          toast('上游接口触发限流，请稍后再试', true);
+        } else if (data?.runtime?.lastError) {
+          toast(`源站同步失败：${data.runtime.lastError}`, true);
+        } else {
+          toast('源站同步执行结束', true);
+        }
+      }
+    }
+    return true;
+  }
+
+  async function triggerUpstreamSync(force) {
+    const incBtn = $('sync-run-inc-btn');
+    const fullBtn = $('sync-run-full-btn');
+    if (incBtn) incBtn.disabled = true;
+    if (fullBtn) fullBtn.disabled = true;
+    const reqSeq = ++state.syncReqSeq;
+    stopSyncPolling();
+    try {
+      const data = await request('/api/admin/upstream-sync/run', { force: Boolean(force) });
+      if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return;
+      state.syncPollFailures = 0;
+      state.syncData = data;
+      state.syncWasRunning = Boolean(data?.runtime?.running ?? true);
+      renderSyncRuntimeAndKpis(data);
+      toast(force ? '已启动全量对账同步任务' : '已启动增量同步任务');
+      if (data?.runtime?.running && isSyncPanelActive()) scheduleSyncPolling();
+    } catch (err) {
+      if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return;
+      toast(err.message, true);
+      if (err?.status === 409) {
+        void loadUpstreamSync(false).catch(() => {});
+      } else {
+        renderSyncRuntimeAndKpis(state.syncData || {});
+      }
+    }
+  }
+
+  const syncFormEl = $('admin-sync-form');
+  if (syncFormEl) {
+    const bindClearBtn = (btnId, flagKey, inputName, badgeId, hasGetter, maskedGetter, emptyPh, savedPh, clearLbl) => {
+      const btn = $(btnId);
+      const inputEl = syncFormEl.elements[inputName];
+      if (btn) {
+        btn.onclick = () => {
+          state.syncClearFlags[flagKey] = !state.syncClearFlags[flagKey];
+          if (state.syncClearFlags[flagKey] && inputEl) inputEl.value = '';
+          renderSecretFieldMeta({
+            badgeId,
+            clearBtnId: btnId,
+            inputEl,
+            hasSecret: hasGetter(),
+            masked: maskedGetter(),
+            flagKey,
+            emptyPlaceholder: emptyPh,
+            savedPlaceholder: savedPh,
+            clearLabel: clearLbl
+          });
+        };
+      }
+      if (inputEl) {
+        inputEl.addEventListener('input', () => {
+          if (inputEl.value.trim() && state.syncClearFlags[flagKey]) {
+            state.syncClearFlags[flagKey] = false;
+            renderSecretFieldMeta({
+              badgeId,
+              clearBtnId: btnId,
+              inputEl,
+              hasSecret: hasGetter(),
+              masked: maskedGetter(),
+              flagKey,
+              emptyPlaceholder: emptyPh,
+              savedPlaceholder: savedPh,
+              clearLabel: clearLbl
+            });
+          }
+        });
+      }
+    };
+
+    bindClearBtn(
+      'sync-token-clear-btn', 'token', 'upstreamToken', 'sync-token-badge',
+      () => Boolean(state.syncData?.config?.hasToken),
+      () => state.syncData?.config?.tokenMasked,
+      '粘贴上游站点 Bearer Token', '留空保持现有凭证不变', '清空已存凭证'
+    );
+    bindClearBtn(
+      'wecom-webhook-clear-btn', 'webhook', 'wecomWebhookUrl', 'wecom-webhook-badge',
+      () => Boolean(state.syncData?.config?.wecom?.hasWebhook),
+      () => state.syncData?.config?.wecom?.webhookMasked,
+      'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...', '留空保持现有 Webhook 不变', '清空已存地址'
+    );
+    bindClearBtn(
+      'wecom-secret-clear-btn', 'secret', 'wecomSecret', 'wecom-secret-badge',
+      () => Boolean(state.syncData?.config?.wecom?.hasSecret),
+      () => state.syncData?.config?.wecom?.secretMasked,
+      '填写自建应用 Secret', '留空保持现有 Secret 不变', '清空已存密钥'
+    );
+
+    syncFormEl.onsubmit = async ev => {
+      ev.preventDefault();
+      const f = syncFormEl.elements;
+      const intervalHours = Number(f.intervalHours.value.trim());
+      if (!Number.isFinite(intervalHours) || intervalHours < 0.25 || intervalHours > 168) {
+        toast('定时同步周期需在 0.25 至 168 小时之间', true);
+        f.intervalHours.focus();
+        return;
+      }
+      const saveBtn = $('admin-sync-save');
+      if (saveBtn) saveBtn.disabled = true;
+      const reqSeq = ++state.syncReqSeq;
+      stopSyncPolling();
+      try {
+        const data = await request('/api/admin/upstream-sync', {
+          enabled: getSwitch('syncEnabled'),
+          upstreamOrigin: f.upstreamOrigin.value.trim() || 'https://proxy.mcii.cc',
+          upstreamToken: f.upstreamToken.value.trim(),
+          clearToken: Boolean(state.syncClearFlags.token),
+          intervalHours,
+          detailsMode: getSelectValue('sync-details-mode', 'first'),
+          reconcileCatalog: getSwitch('syncReconcile'),
+          wecom: buildWecomDraftPayload()
+        }, 'PUT');
+        if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return;
+        state.syncPollFailures = 0;
+        state.syncData = data;
+        hydrateSyncForm(data.config || {});
+        renderSyncRuntimeAndKpis(data);
+        state.syncWasRunning = Boolean(data?.runtime?.running);
+        if (state.syncWasRunning && isSyncPanelActive()) scheduleSyncPolling();
+        toast('源站同步与企业微信通知配置已保存');
+      } catch (err) {
+        if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return;
+        toast(err.message, true);
+        if (state.syncWasRunning && isSyncPanelActive()) scheduleSyncPolling();
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+      }
+    };
+  }
+
+  const syncIncBtn = $('sync-run-inc-btn');
+  if (syncIncBtn) syncIncBtn.onclick = () => void triggerUpstreamSync(false);
+  const syncFullBtn = $('sync-run-full-btn');
+  if (syncFullBtn) syncFullBtn.onclick = () => void triggerUpstreamSync(true);
+
+  const syncTestBtn = $('sync-test-notify-btn');
+  if (syncTestBtn) {
+    syncTestBtn.onclick = async () => {
+      const label = $('sync-test-notify-label');
+      syncTestBtn.disabled = true;
+      syncTestBtn.classList.add('is-loading');
+      if (label) label.textContent = '发送中…';
+      try {
+        const res = await request('/api/admin/upstream-sync/test-notify', {
+          wecom: buildWecomDraftPayload()
+        });
+        toast(res?.message || '企业微信测试通知已送达');
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        syncTestBtn.disabled = false;
+        syncTestBtn.classList.remove('is-loading');
+        if (label) label.textContent = '发送测试通知';
+      }
+    };
+  }
+
+  document.querySelectorAll('#wecom-mode-seg [data-wecom-mode]').forEach(btn => {
+    btn.onclick = () => {
+      state.wecomMode = btn.dataset.wecomMode === 'app' ? 'app' : 'webhook';
+      syncWecomModeUi();
+    };
+  });
+
   // Modals (backdrop click & Escape close)
   const userModal = $('admin-user-modal');
   const takedownModal = $('admin-takedown-modal');
@@ -2049,7 +2737,15 @@
   }
 
   async function switchTab(tab) {
+    const prevTab = state.tab;
     state.tab = TAB_TITLES[tab] ? tab : 'overview';
+    if (prevTab === 'sync' && state.tab !== 'sync') {
+      state.syncReqSeq += 1;
+      stopSyncPolling();
+      state.syncPollFailures = 0;
+    } else if (state.tab !== 'sync') {
+      stopSyncPolling();
+    }
     setMobileDrawer(false);
     $('adm-page-title').textContent = TAB_TITLES[state.tab];
     document.querySelectorAll('[data-admin-tab]').forEach(btn => {
@@ -2065,6 +2761,7 @@
       else if (state.tab === 'sources') await loadSources();
       else if (state.tab === 'subscriptions') await loadSubs();
       else if (state.tab === 'settings') await loadSettings();
+      else if (state.tab === 'sync') await loadUpstreamSync(true);
     } catch (err) {
       toast(err.message, true);
     }
@@ -2176,6 +2873,11 @@
       return;
     }
     resetLogout();
+    state.syncReqSeq += 1;
+    stopSyncPolling();
+    state.syncWasRunning = false;
+    state.syncPollFailures = 0;
+    state.tab = 'overview';
     await request('/api/auth/logout', {}, 'POST').catch(() => {});
     const hadAdminToken = Boolean(localStorage.getItem(STORAGE_TOKEN));
     localStorage.removeItem(STORAGE_TOKEN);
@@ -2200,6 +2902,16 @@
   mountSelect('subs-sort', [['pulled_desc', '最近拉取'], ['updated_desc', '最新更新'], ['pulls7d_desc', '7日拉取最多'], ['nodes_desc', '节点最多'], ['sources_desc', '引用来源最多']], 'pulled_desc', () => { state.subsPage = 1; void loadSubs(); });
   mountSelect('smtp-security-select', [['ssl', 'SSL / TLS (465)'], ['starttls', 'STARTTLS (587)'], ['none', '不加密 (25)']], 'ssl');
   mountSelect('takedown-reason-select', [['invalid', '节点长期失效'], ['owner_request', '提供方要求下架'], ['abuse', '违规内容'], ['other', '其他原因']], 'invalid');
+  mountSelect('sync-details-mode', [
+    ['first', '首屏快速采样（推荐，低内存）'],
+    ['all', '全量分页明细'],
+    ['none', '仅拉取节点配置']
+  ], 'first');
+  mountSelect('wecom-notify-on', [
+    ['always', '每次同步完成均通知'],
+    ['changes_or_error', '仅节点变更或异常时通知'],
+    ['error_only', '仅同步异常时通知']
+  ], 'always');
 
   // Login flow
   async function enterShell() {

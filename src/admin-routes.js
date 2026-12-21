@@ -59,7 +59,8 @@ export function createAdminHandlers({
   sendMail,
   passwordBytes,
   forceRefreshSource,
-  invalidate
+  invalidate,
+  upstreamSync
 }) {
   return async function handleAdmin(req, res, url, user) {
     const path = url.pathname;
@@ -1227,6 +1228,27 @@ export function createAdminHandlers({
         await invalidate();
         return send(res, 204);
       }
+    }
+
+    if (path === '/api/admin/upstream-sync' && method === 'GET') {
+      if (!upstreamSync) throw new HttpError(503, '源站同步服务未启用');
+      return send(res, 200, await upstreamSync.getStatus());
+    }
+    if (path === '/api/admin/upstream-sync' && method === 'PUT') {
+      if (!upstreamSync) throw new HttpError(503, '源站同步服务未启用');
+      const input = await bodyOf(req);
+      return send(res, 200, await upstreamSync.updateConfig(input));
+    }
+    if (path === '/api/admin/upstream-sync/run' && method === 'POST') {
+      if (!upstreamSync) throw new HttpError(503, '源站同步服务未启用');
+      const input = await bodyOf(req).catch(() => ({}));
+      const result = await upstreamSync.triggerRun({ force: Boolean(input?.force) });
+      return send(res, result.status, result.payload);
+    }
+    if (path === '/api/admin/upstream-sync/test-notify' && method === 'POST') {
+      if (!upstreamSync) throw new HttpError(503, '源站同步服务未启用');
+      const input = await bodyOf(req).catch(() => ({}));
+      return send(res, 200, await upstreamSync.testNotify(input?.wecom));
     }
 
     return false;
