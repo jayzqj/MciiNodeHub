@@ -314,6 +314,7 @@ pub struct AppState {
     pub engine: Arc<crate::engine::Engine>,
     pub settings: Arc<Mutex<DesktopSettings>>,
     pub proxy: Arc<crate::proxy::ProxyManager>,
+    pub mihomo_cdn_base: Arc<Mutex<Option<String>>>,
     pub all_nodes: Arc<crate::all_nodes::AllNodesManager>,
 }
 

@@ -159,7 +159,12 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     fn asset() -> Result<(Vec<Mirror>, &'static str), String> {
+        Self::asset_with_cdn(None)
+    }
+
+    fn asset_with_cdn(cdn_base: Option<&str>) -> Result<(Vec<Mirror>, &'static str), String> {
         let (arch, digest) = match std::env::consts::ARCH {
             "x86_64" => (
                 "amd64-compatible",
@@ -171,37 +176,61 @@ impl Engine {
             ),
             _ => return Err("此版本支持 Windows x64 和 ARM64".into()),
         };
-        let official = format!("{ORIGIN}/{VERSION}/mihomo-windows-{arch}-{VERSION}.zip");
-        Ok((
-            vec![
-                Mirror {
-                    id: "official",
-                    url: official.clone(),
-                },
-                Mirror {
-                    id: "ghfast",
-                    url: format!("https://ghfast.top/{official}"),
-                },
-                Mirror {
-                    id: "gh-proxy",
-                    url: format!("https://gh-proxy.com/{official}"),
-                },
-            ],
-            digest,
-        ))
+        let filename = format!("mihomo-windows-{arch}-{VERSION}.zip");
+        let official = format!("{ORIGIN}/{VERSION}/{filename}");
+        let mut mirrors = Vec::with_capacity(7);
+        if let Some(raw_base) = cdn_base {
+            let trimmed = raw_base.trim().trim_end_matches('/');
+            if !trimmed.is_empty()
+                && (trimmed.starts_with("https://") || trimmed.starts_with("http://127.0.0.1"))
+            {
+                mirrors.push(Mirror {
+                    id: "mcii-cdn",
+                    url: format!("{trimmed}/{filename}"),
+                });
+            }
+        }
+        mirrors.extend([
+            Mirror {
+                id: "hk-gh-proxy",
+                url: format!("https://hk.gh-proxy.org/{official}"),
+            },
+            Mirror {
+                id: "ghfile",
+                url: format!("https://ghfile.geekertao.top/{official}"),
+            },
+            Mirror {
+                id: "wget-la",
+                url: format!("https://wget.la/{official}"),
+            },
+            Mirror {
+                id: "gh-proxy-org",
+                url: format!("https://gh-proxy.org/{official}"),
+            },
+            Mirror {
+                id: "gh-proxy",
+                url: format!("https://gh-proxy.com/{official}"),
+            },
+            Mirror {
+                id: "official",
+                url: official.clone(),
+            },
+        ]);
+        Ok((mirrors, digest))
     }
 
-    pub async fn probe_mirrors(&self) -> Result<Vec<MirrorProbe>, String> {
-        self.probe_mirrors_with_cb(|_| {}).await
-    }
-
-    pub async fn probe_mirrors_with_cb<F>(&self, on_item: F) -> Result<Vec<MirrorProbe>, String>
+    pub async fn probe_mirrors_with_cb<F>(
+        &self,
+        cdn_base: Option<&str>,
+        on_item: F,
+    ) -> Result<Vec<MirrorProbe>, String>
     where
         F: Fn(&MirrorProbe),
     {
-        let (mirrors, _) = Self::asset()?;
+        let (mirrors, _) = Self::asset_with_cdn(cdn_base)?;
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("无法初始化镜像测速: {e}"))?;
         let mut probes = tokio::task::JoinSet::new();
@@ -228,6 +257,7 @@ impl Engine {
     pub async fn install<F>(
         &self,
         selected: Option<&str>,
+        cdn_base: Option<&str>,
         progress: F,
     ) -> Result<EngineInfo, String>
     where
@@ -236,14 +266,14 @@ impl Engine {
         if !cfg!(target_os = "windows") {
             return Err("此版本支持 Windows x64 和 ARM64".into());
         }
-        let (mut mirrors, digest) = Self::asset()?;
+        let (mut mirrors, digest) = Self::asset_with_cdn(cdn_base)?;
         if let Some(id) = selected {
             mirrors.retain(|mirror| mirror.id == id);
             if mirrors.is_empty() {
                 return Err("未知的 Mihomo 下载源".into());
             }
         } else {
-            let ranked = self.probe_mirrors().await?;
+            let ranked = self.probe_mirrors_with_cb(cdn_base, |_| {}).await?;
             mirrors.sort_by_key(|mirror| {
                 ranked
                     .iter()
@@ -818,7 +848,7 @@ async fn probe_mirror(client: reqwest::Client, mirror: Mirror) -> MirrorProbe {
     let result = async {
         let mut response = client
             .get(mirror.url)
-            .header("Range", "bytes=0-131071")
+            .header("Range", "bytes=0-32767")
             .send()
             .await
             .ok()?;
@@ -831,7 +861,7 @@ async fn probe_mirror(client: reqwest::Client, mirror: Mirror) -> MirrorProbe {
         }
         let first_byte_ms = started.elapsed().as_millis() as u64;
         let mut size = first.len();
-        while size < 131072 {
+        while size < 32768 {
             match response.chunk().await.ok()? {
                 Some(chunk) => size += chunk.len(),
                 None => break,
@@ -1344,4 +1374,47 @@ fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    #[test]
+    fn asset_lists_expected_live_mirrors_and_digest() {
+        if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
+            return;
+        }
+        let (mirrors, digest) = Engine::asset().expect("asset metadata");
+        let ids: Vec<&str> = mirrors.iter().map(|m| m.id).collect();
+        assert_eq!(
+            ids,
+            vec!["hk-gh-proxy", "ghfile", "wget-la", "gh-proxy-org", "gh-proxy", "official"]
+        );
+        assert_eq!(digest.len(), 64);
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        for mirror in mirrors {
+            assert!(mirror.url.starts_with("https://"), "mirror {} must use HTTPS", mirror.id);
+        }
+    }
+
+    #[test]
+    fn asset_with_cdn_prepends_dynamic_mirror() {
+        if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
+            return;
+        }
+        let (mirrors, digest) = Engine::asset_with_cdn(Some("https://cdn.example.test/mihomo/"))
+            .expect("asset metadata with cdn");
+        assert_eq!(mirrors[0].id, "mcii-cdn");
+        assert!(
+            mirrors[0]
+                .url
+                .starts_with("https://cdn.example.test/mihomo/mihomo-windows-")
+        );
+        assert!(mirrors[0].url.ends_with(&format!("-{VERSION}.zip")));
+        assert_eq!(digest.len(), 64);
+
+        let (no_cdn, _) = Engine::asset_with_cdn(None).expect("asset metadata without cdn");
+        assert!(!no_cdn.iter().any(|m| m.id == "mcii-cdn"));
+    }
 }

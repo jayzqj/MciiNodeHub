@@ -2706,6 +2706,7 @@ pub async fn mcii_api_origin_set(state: State<'_, AppState>, origin: String) -> 
         }
         *session_guard = restored;
     }
+    *state.mihomo_cdn_base.lock().await = None;
     state.all_nodes.reset_context().await;
 
     Ok(json!({

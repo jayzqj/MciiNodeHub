@@ -2071,9 +2071,25 @@
       });
       const sub = packed?.subscription || packed;
       if (sub?.id) {
-        if (packed?.packedSourceId) savePackedSubMapping(sub.id, packed.packedSourceId);
+        if (packed?.packedSourceId) {
+          savePackedSubMapping(sub.id, packed.packedSourceId);
+          state.pullCache?.delete?.(packed.packedSourceId);
+        }
+        state.catalogCache?.clear?.();
+        state.detailsCache?.clear?.();
+        state.tabFetchedAt.discover = 0;
+        state.tabFetchedAt.publish = 0;
+        state.tabFetchedAt.subscriptions = 0;
         state.subSelectionCache.delete(sub.id);
         state.subYamlCache.delete(sub.id);
+        const savedSub = {
+          ...sub,
+          source_ids: Array.isArray(sub?.source_ids) ? sub.source_ids : (packed?.packedSourceId ? [packed.packedSourceId] : []),
+          profile_id: sub?.profile_id ?? profileId,
+          updated_at: sub?.updated_at || new Date().toISOString()
+        };
+        state.subscriptions = [savedSub, ...(state.subscriptions || []).filter(s => s.id !== savedSub.id && !s.isTourDemo)];
+        state.activeSubscriptionId = savedSub.id;
       }
       if (existingSubId) {
         state.subSelectionCache.delete(existingSubId);
@@ -2601,6 +2617,8 @@
     closeSettingsModal();
 
     state.pullCache.clear();
+    state.catalogCache?.clear?.();
+    state.detailsCache?.clear?.();
     state.subSelectionCache.clear();
     state.subYamlCache.clear();
     state.tabFetchedAt = {};
@@ -2934,6 +2952,16 @@
           if (result?.id) {
             state.subSelectionCache.delete(result.id);
             state.subYamlCache.delete(result.id);
+            const savedSub = {
+              ...result,
+              source_ids: Array.isArray(result?.source_ids) ? result.source_ids : sources.map(s => s.id),
+              source_versions: Array.isArray(result?.source_versions) ? result.source_versions : sources.map(s => s.version),
+              profile_id: result?.profile_id ?? profileId,
+              updated_at: result?.updated_at || new Date().toISOString()
+            };
+            state.subscriptions = [savedSub, ...(state.subscriptions || []).filter(s => s.id !== savedSub.id && !s.isTourDemo)];
+            state.activeSubscriptionId = savedSub.id;
+            state.tabFetchedAt.subscriptions = Date.now();
           }
           if (form.existing) {
             state.subSelectionCache.delete(form.existing);
