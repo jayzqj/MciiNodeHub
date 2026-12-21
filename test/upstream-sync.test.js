@@ -439,3 +439,300 @@ test('review regressions: failure backoff, dataKey enforcement, DB error propaga
     rmSync(tmpParent, { recursive: true, force: true });
   }
 });
+
+test('upstream account password encryption, refreshTokenByLogin, auto-login, and 401 silent relogin retry', async () => {
+  const key = randomBytes(32);
+  const db = createMemoryDb();
+  const cacheDir = makeTempDir();
+  try {
+    let loginCalls = 0;
+    let syncAttempts = 0;
+    const seenTokens = [];
+
+    const mockFetch = async (url, init) => {
+      assert.equal(String(url), 'https://source.example/api/auth/login');
+      const body = JSON.parse(init.body);
+      loginCalls++;
+      if (body.password === 'wrong-pass-secret') {
+        return new Response(JSON.stringify({ error: 'invalid creds wrong-pass-secret' }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ token: `fresh_tok_${loginCalls}` }), { status: 200 });
+    };
+
+    const svc = createUpstreamSyncService({
+      db,
+      dataKey: key,
+      cacheDir,
+      env: {},
+      fetchImpl: mockFetch,
+      syncFn: async ({ token }) => {
+        syncAttempts++;
+        seenTokens.push(token);
+        if (token === 'expired_tok_1') {
+          const err = new Error('HTTP 401 Unauthorized');
+          err.status = 401;
+          throw err;
+        }
+        return {
+          syncedAt: '2026-12-21T10:00:00.000Z',
+          changedSourceFiles: [],
+          userConfigsPath: '',
+          catalogComplete: true,
+          summary: { sourcesTotal: 5, sourcesFailed: 0 }
+        };
+      },
+      importFn: async () => ({ importedCount: 0, reconciledDisabled: 0, reconciledRestored: 0 }),
+      logger: { log() {}, warn() {} }
+    });
+
+    // 1) 未配置 dataKey 时 refreshTokenByLogin 拒存 503
+    const dbNoKey = createMemoryDb();
+    const svcNoKey = createUpstreamSyncService({ db: dbNoKey, dataKey: null, cacheDir, env: {}, fetchImpl: mockFetch });
+    await assert.rejects(
+      () => svcNoKey.refreshTokenByLogin({ upstreamOrigin: 'https://source.example', upstreamUsername: 'user@example.com', upstreamPassword: 'pw' }),
+      { status: 503 }
+    );
+
+    // 2) 允许仅凭账号+密码启用定时同步，密码加密存储且绝不回显明文前缀
+    const saved = await svc.updateConfig({
+      enabled: true,
+      upstreamOrigin: 'https://source.example',
+      upstreamUsername: 'user@example.com',
+      upstreamPassword: 'my_super_secret_password'
+    });
+    const rawStored = db.settings.get('upstream_sync');
+    assert.ok(isSealedText(rawStored.upstreamPassword));
+    assert.ok(!JSON.stringify(rawStored).includes('my_super_secret_password'));
+    assert.equal(saved.config.upstreamUsername, 'user@example.com');
+    assert.equal(saved.config.hasPassword, true);
+    assert.equal(saved.config.passwordMasked, '已加密保存');
+    assert.ok(!JSON.stringify(saved).includes('my_super'));
+
+    // 3) 首次执行无 token -> 自动登录获取 fresh_tok_1 并成功
+    await svc.triggerRun({ force: false });
+    await svc.waitForIdle();
+    const afterFirst = await svc.getStatus();
+    assert.equal(loginCalls, 1);
+    assert.equal(syncAttempts, 1);
+    assert.deepEqual(seenTokens, ['fresh_tok_1']);
+    assert.equal(afterFirst.runtime.lastStatus, 'ok');
+    assert.equal(afterFirst.history[0].tokenRefreshed, true);
+    assert.equal(afterFirst.config.hasToken, true);
+    assert.ok(isSealedText(db.settings.get('upstream_sync').upstreamToken));
+
+    // 4) 模拟 Token 过期（401） -> 自动重登获取 fresh_tok_2 并当轮无感重试成功
+    await svc.updateConfig({ upstreamToken: 'expired_tok_1' });
+    await svc.triggerRun({ force: false });
+    await svc.waitForIdle();
+    const afterRelogin = await svc.getStatus();
+    assert.equal(loginCalls, 2);
+    assert.equal(syncAttempts, 3);
+    assert.deepEqual(seenTokens, ['fresh_tok_1', 'expired_tok_1', 'fresh_tok_2']);
+    assert.equal(afterRelogin.runtime.lastStatus, 'ok');
+    assert.equal(afterRelogin.history[0].tokenRefreshed, true);
+    assert.equal(afterRelogin.history[0].error, null);
+
+    // 5) refreshTokenByLogin 密码错误时报错且绝不泄漏密码明文
+    await assert.rejects(
+      () => svc.refreshTokenByLogin({ upstreamOrigin: 'https://source.example', upstreamUsername: 'user@example.com', upstreamPassword: 'wrong-pass-secret' }),
+      err => err.status === 502 && !err.message.includes('wrong-pass-secret')
+    );
+
+    // 6) refreshTokenByLogin 成功更新账号/密码/Token 并加密落盘
+    const refreshed = await svc.refreshTokenByLogin({
+      upstreamOrigin: 'https://source.example',
+      upstreamUsername: 'new@example.com',
+      upstreamPassword: 'new_password_ok'
+    });
+    assert.equal(refreshed.config.upstreamUsername, 'new@example.com');
+    assert.equal(refreshed.config.hasPassword, true);
+    assert.equal(refreshed.config.hasToken, true);
+    assert.equal(unsealUpstreamSyncConfig(key, db.settings.get('upstream_sync')).upstreamToken, 'fresh_tok_4');
+
+    // 7) clearPassword 清空密码
+    const cleared = await svc.updateConfig({ clearPassword: true, clearToken: true, enabled: false });
+    assert.equal(cleared.config.hasPassword, false);
+    assert.equal(cleared.config.passwordMasked, '');
+
+    // 8) 边界：以 "enc1:" 开头的普通密码仍会被正确加密并完整还原（不误判为已有密文）
+    await svc.updateConfig({
+      enabled: true,
+      upstreamOrigin: 'https://source.example',
+      upstreamUsername: 'edge@example.com',
+      upstreamPassword: 'enc1:literal-password-not-cipher'
+    });
+    const rawStoredEdge = db.settings.get('upstream_sync').upstreamPassword;
+    assert.notEqual(rawStoredEdge, 'enc1:literal-password-not-cipher');
+    assert.equal(unsealUpstreamSyncConfig(key, db.settings.get('upstream_sync')).upstreamPassword, 'enc1:literal-password-not-cipher');
+
+    svc.stopScheduler();
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('relogin review regressions: configGen conflict guard, mid-sync 401 propagation, and DB persist error status', async () => {
+  const key = randomBytes(32);
+  const cacheDir = makeTempDir();
+  let failSettingsWrite = false;
+  const settings = new Map();
+  const db = {
+    settings,
+    async query(sql, params = []) {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.startsWith('SELECT value FROM app_settings WHERE key = $1')) {
+        return settings.has(params[0]) ? { rows: [{ value: settings.get(params[0]) }], rowCount: 1 } : { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith('INSERT INTO app_settings(key, value, updated_at) VALUES($1, $2::jsonb, now())')) {
+        if (failSettingsWrite && params[0] === 'upstream_sync') {
+          throw new Error('simulated_db_readonly');
+        }
+        settings.set(params[0], JSON.parse(params[1]));
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+  };
+
+  try {
+    // A) refreshTokenByLogin 期间若管理员并发调用了 updateConfig，旧登录请求返回 409 且不覆盖新配置
+    let releaseSlowLogin;
+    const slowLoginGate = new Promise(r => { releaseSlowLogin = r; });
+    let slowFetchPhase = true;
+    const svc = createUpstreamSyncService({
+      db,
+      dataKey: key,
+      cacheDir,
+      env: {},
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/api/auth/login')) {
+          if (slowFetchPhase) await slowLoginGate;
+          return new Response(JSON.stringify({ token: 'tok_from_login' }), { status: 200 });
+        }
+        throw new Error(`unexpected ${url}`);
+      },
+      syncFn: async ({ token }) => {
+        if (token === 'stale_mid_401') {
+          const err = new Error('HTTP 401: /api/sources/s1/nodes');
+          err.status = 401;
+          throw err;
+        }
+        return {
+          syncedAt: new Date().toISOString(),
+          catalogComplete: true,
+          changedSourceFiles: [],
+          summary: { sourcesTotal: 3, sourcesFailed: 0 }
+        };
+      },
+      importFn: async () => ({ importedCount: 0, reconciledDisabled: 0, reconciledRestored: 0 }),
+      logger: { log() {}, warn() {} }
+    });
+
+    await svc.updateConfig({
+      enabled: true,
+      upstreamOrigin: 'https://source.example',
+      upstreamUsername: 'first@example.com',
+      upstreamPassword: 'pw1',
+      upstreamToken: 'init_tok'
+    });
+
+    const pendingLogin = svc.refreshTokenByLogin({
+      upstreamOrigin: 'https://source.example',
+      upstreamUsername: 'first@example.com',
+      upstreamPassword: 'pw1'
+    });
+    // 在登录请求挂起期间，管理员切换到了新账号与新 Token
+    await svc.updateConfig({
+      upstreamUsername: 'second@example.com',
+      upstreamPassword: 'pw2',
+      upstreamToken: 'newer_manual_tok'
+    });
+    releaseSlowLogin();
+    await assert.rejects(() => pendingLogin, { status: 409 });
+    assert.equal(unsealUpstreamSyncConfig(key, settings.get('upstream_sync')).upstreamToken, 'newer_manual_tok');
+    assert.equal((await svc.getStatus()).config.upstreamUsername, 'second@example.com');
+
+    // B) 续期写库失败时，不得谎报 ok / tokenRefreshed=true，必须标记 partial_failure
+    slowFetchPhase = false;
+    await svc.updateConfig({ upstreamToken: 'stale_mid_401' });
+    failSettingsWrite = true;
+    await svc.triggerRun({ force: false });
+    await svc.waitForIdle();
+    const partialSt = await svc.getStatus();
+    assert.equal(partialSt.runtime.lastStatus, 'partial_failure');
+    assert.equal(partialSt.history[0].tokenRefreshed, false);
+    assert.match(partialSt.history[0].error || '', /持久化失败/);
+
+    failSettingsWrite = false;
+
+    // C) 真实 syncOfficialNodes 中途单来源返回 401 时向上抛出并触发自动重登续期重试
+    let midAuthPhase = 0;
+    const svcRealSync = createUpstreamSyncService({
+      db,
+      dataKey: key,
+      cacheDir: makeTempDir(),
+      env: {},
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        const auth = init?.headers?.Authorization || '';
+        if (u.endsWith('/api/auth/login')) {
+          return new Response(JSON.stringify({ token: 'fresh_after_mid_401' }), { status: 200 });
+        }
+        if (u.endsWith('/api/me')) {
+          return new Response(JSON.stringify({ id: 9, username: 'u' }), { status: 200 });
+        }
+        if (u.includes('/api/catalog')) {
+          const items = u.includes('mine=0') ? [{
+            id: '11111111-1111-4111-8111-111111111111',
+            title: 'S1',
+            version: 1,
+            node_count: 1,
+            provider_passed: 1,
+            provider_total: 1,
+            score: 88
+          }] : [];
+          return new Response(JSON.stringify({
+            total: items.length,
+            next: null,
+            items
+          }), { status: 200 });
+        }
+        if (u.includes('/sources/11111111-1111-4111-8111-111111111111/nodes')) {
+          if (auth === 'Bearer expiring_mid_run_tok') {
+            midAuthPhase += 1;
+            return new Response(JSON.stringify({ error: '登录已过期' }), { status: 401 });
+          }
+          return new Response(JSON.stringify([{ id: 'n1', config: { name: 'N1', type: 'vless', server: 'example.com', port: 443 } }]), { status: 200 });
+        }
+        if (u.includes('/details')) {
+          return new Response(JSON.stringify({ filteredNodeCount: 1, exitRegions: {} }), { status: 200 });
+        }
+        if (u.endsWith('/api/rule-profiles') || u.endsWith('/api/subscriptions')) {
+          return new Response(JSON.stringify({ items: [] }), { status: 200 });
+        }
+        throw new Error(`unexpected url ${u}`);
+      },
+      importFn: async () => ({ importedCount: 1, reconciledDisabled: 0, reconciledRestored: 0 }),
+      logger: { log() {}, warn() {} }
+    });
+    await svcRealSync.updateConfig({
+      enabled: true,
+      upstreamOrigin: 'https://source.example',
+      upstreamUsername: 'second@example.com',
+      upstreamPassword: 'pw2',
+      upstreamToken: 'expiring_mid_run_tok'
+    });
+    await svcRealSync.triggerRun({ force: false });
+    await svcRealSync.waitForIdle();
+    const realSt = await svcRealSync.getStatus();
+    assert.equal(midAuthPhase, 1);
+    assert.equal(realSt.runtime.lastStatus, 'ok');
+    assert.equal(realSt.history[0].tokenRefreshed, true);
+    assert.equal(unsealUpstreamSyncConfig(key, settings.get('upstream_sync')).upstreamToken, 'fresh_after_mid_401');
+
+    svcRealSync.stopScheduler();
+    svc.stopScheduler();
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});

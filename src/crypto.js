@@ -54,10 +54,10 @@ export function isSealedBuffer(value) {
   return Buffer.isBuffer(value) && value.length >= bufferPrefix.length + nonceSize + tagSize && value.subarray(0, bufferPrefix.length).equals(bufferPrefix);
 }
 
-export function sealText(key, purpose, plain) {
+export function sealText(key, purpose, plain, { forcePlain = false } = {}) {
   if (!key || plain === null || plain === undefined || plain === '') return plain;
   const str = String(plain);
-  if (isSealedText(str)) return str;
+  if (!forcePlain && isAlreadySealedForKey(key, purpose, str)) return str;
   const nonce = randomBytes(nonceSize);
   const cipher = createCipheriv('aes-256-gcm', key, nonce);
   cipher.setAAD(Buffer.from(purpose, 'utf8'));
@@ -127,25 +127,38 @@ export function unsealBuffer(key, purpose, value) {
   }
 }
 
+export function isAlreadySealedForKey(key, purpose, value) {
+  if (!key || !isSealedText(value)) return false;
+  try {
+    unsealText(key, purpose, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function sealAppSecrets(key, obj) {
   if (!key || !obj || typeof obj !== 'object') return obj;
   const clone = structuredClone(obj);
-  if (clone.github?.clientSecret && !isSealedText(clone.github.clientSecret)) {
+  if (clone.github?.clientSecret && !isAlreadySealedForKey(key, PURPOSES.appSecret, clone.github.clientSecret)) {
     clone.github.clientSecret = sealText(key, PURPOSES.appSecret, clone.github.clientSecret);
   }
-  if (clone.linuxdo?.clientSecret && !isSealedText(clone.linuxdo.clientSecret)) {
+  if (clone.linuxdo?.clientSecret && !isAlreadySealedForKey(key, PURPOSES.appSecret, clone.linuxdo.clientSecret)) {
     clone.linuxdo.clientSecret = sealText(key, PURPOSES.appSecret, clone.linuxdo.clientSecret);
   }
-  if (typeof clone.password === 'string' && clone.password && !isSealedText(clone.password)) {
+  if (typeof clone.password === 'string' && clone.password && !isAlreadySealedForKey(key, PURPOSES.appSecret, clone.password)) {
     clone.password = sealText(key, PURPOSES.appSecret, clone.password);
   }
-  if (typeof clone.upstreamToken === 'string' && clone.upstreamToken && !isSealedText(clone.upstreamToken)) {
+  if (typeof clone.upstreamToken === 'string' && clone.upstreamToken && !isAlreadySealedForKey(key, PURPOSES.appSecret, clone.upstreamToken)) {
     clone.upstreamToken = sealText(key, PURPOSES.appSecret, clone.upstreamToken);
   }
-  if (typeof clone.wecom?.webhookUrl === 'string' && clone.wecom.webhookUrl && !isSealedText(clone.wecom.webhookUrl)) {
+  if (typeof clone.upstreamPassword === 'string' && clone.upstreamPassword && !isAlreadySealedForKey(key, PURPOSES.appSecret, clone.upstreamPassword)) {
+    clone.upstreamPassword = sealText(key, PURPOSES.appSecret, clone.upstreamPassword);
+  }
+  if (typeof clone.wecom?.webhookUrl === 'string' && clone.wecom.webhookUrl && !isAlreadySealedForKey(key, PURPOSES.appSecret, clone.wecom.webhookUrl)) {
     clone.wecom.webhookUrl = sealText(key, PURPOSES.appSecret, clone.wecom.webhookUrl);
   }
-  if (typeof clone.wecom?.secret === 'string' && clone.wecom.secret && !isSealedText(clone.wecom.secret)) {
+  if (typeof clone.wecom?.secret === 'string' && clone.wecom.secret && !isAlreadySealedForKey(key, PURPOSES.appSecret, clone.wecom.secret)) {
     clone.wecom.secret = sealText(key, PURPOSES.appSecret, clone.wecom.secret);
   }
   return clone;
@@ -165,6 +178,9 @@ export function unsealAppSecrets(key, obj) {
   }
   if (typeof clone.upstreamToken === 'string' && isSealedText(clone.upstreamToken)) {
     clone.upstreamToken = unsealText(key, PURPOSES.appSecret, clone.upstreamToken);
+  }
+  if (typeof clone.upstreamPassword === 'string' && isSealedText(clone.upstreamPassword)) {
+    clone.upstreamPassword = unsealText(key, PURPOSES.appSecret, clone.upstreamPassword);
   }
   if (typeof clone.wecom?.webhookUrl === 'string' && isSealedText(clone.wecom.webhookUrl)) {
     clone.wecom.webhookUrl = unsealText(key, PURPOSES.appSecret, clone.wecom.webhookUrl);
@@ -186,7 +202,7 @@ export async function ensureEncryption(db, key) {
   const hasSecretCipher = settingsRows.rows.some(r => {
     const v = r.value || {};
     return isSealedText(v.github?.clientSecret) || isSealedText(v.linuxdo?.clientSecret) || isSealedText(v.password)
-      || isSealedText(v.upstreamToken) || isSealedText(v.wecom?.webhookUrl) || isSealedText(v.wecom?.secret);
+      || isSealedText(v.upstreamToken) || isSealedText(v.upstreamPassword) || isSealedText(v.wecom?.webhookUrl) || isSealedText(v.wecom?.secret);
   });
 
   if (!key) {

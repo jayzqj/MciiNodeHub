@@ -1546,6 +1546,32 @@ textarea:-webkit-autofill:focus {
   border: 1px solid var(--border);
   background: var(--inset);
 }
+.adm-sync-auth-box {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+.adm-sync-token-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.adm-sync-token-bar > span {
+  flex: 1 1 180px;
+  font-size: 12px;
+}
+.adm-sync-token-bar .adm-btn {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
 .adm-sync-test-bar {
   display: flex;
   align-items: center;
@@ -1667,6 +1693,7 @@ textarea:-webkit-autofill:focus {
     text-align: center;
     padding: 7px 8px;
   }
+  .adm-sync-token-bar .adm-btn,
   .adm-sync-test-bar .adm-btn {
     width: 100%;
   }
