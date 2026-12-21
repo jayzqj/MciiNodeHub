@@ -349,26 +349,41 @@ const STATUS_LABELS = {
   error: '失败'
 };
 
-export function formatWecomMarkdown({ siteName = 'MCII 节点共享', record }) {
+function truncateUtf8Bytes(str, maxBytes = 1900) {
+  const clean = String(str ?? '');
+  if (Buffer.byteLength(clean, 'utf8') <= maxBytes) return clean;
+  let out = '';
+  let used = 0;
+  for (const ch of clean) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (used + len > maxBytes - 3) break;
+    out += ch;
+    used += len;
+  }
+  return `${out}...`;
+}
+
+export function formatWecomText({ siteName = 'MCII 节点共享', record }) {
   const triggerText = record.trigger === 'manual' ? '手动触发' : '定时任务';
   const statusText = STATUS_LABELS[record.status] || record.status || '未知';
   const durationSec = Math.max(0, Math.round(Number(record.durationMs || 0) / 1000 * 10) / 10);
-  const color = record.status === 'ok' ? 'info' : 'warning';
   const lines = [
-    `### ${siteName} · 源站同步结果`,
-    `> 状态：<font color="${color}">${statusText}</font>`,
-    `> 触发方式：${triggerText}`,
-    `> 耗时：${durationSec} 秒`,
-    `> 扫描来源：${Number(record.sourcesTotal || 0)} 个`,
-    `> 新增/更新入库：${Number(record.importedCount || 0)} 个（检测变更 ${Number(record.sourcesChanged || 0)} 个）`,
-    `> 目录对账：下架 ${Number(record.reconciledDisabled || 0)} 个 / 恢复 ${Number(record.reconciledRestored || 0)} 个`,
-    `> 失败来源：${Number(record.sourcesFailed || 0)} 个`
+    `【${siteName} · 源站同步结果】`,
+    `状态：${statusText}`,
+    `触发方式：${triggerText}`,
+    `耗时：${durationSec} 秒`,
+    `扫描来源：${Number(record.sourcesTotal || 0)} 个`,
+    `新增/更新入库：${Number(record.importedCount || 0)} 个（检测变更 ${Number(record.sourcesChanged || 0)} 个）`,
+    `目录对账：下架 ${Number(record.reconciledDisabled || 0)} 个 / 恢复 ${Number(record.reconciledRestored || 0)} 个`,
+    `失败来源：${Number(record.sourcesFailed || 0)} 个`
   ];
   if (record.error) {
-    lines.push(`> 摘要：${String(record.error).slice(0, 180)}`);
+    lines.push(`摘要：${String(record.error).slice(0, 180)}`);
   }
-  return lines.join('\n');
+  return truncateUtf8Bytes(lines.join('\n'));
 }
+
+export const formatWecomMarkdown = formatWecomText;
 
 export function createWecomNotifier({ fetchImpl = globalThis.fetch, timeoutMs = 10000 } = {}) {
   const tokenCache = new Map();
@@ -412,8 +427,10 @@ export function createWecomNotifier({ fetchImpl = globalThis.fetch, timeoutMs = 
     return String(data.access_token);
   }
 
-  async function send({ wecom, markdown, allowLocalOrigin = false }) {
+  async function send({ wecom, text, markdown, allowLocalOrigin = false }) {
     if (!wecom || typeof wecom !== 'object') throw new HttpError(422, '缺少企业微信配置');
+    const content = truncateUtf8Bytes(text ?? markdown ?? '');
+    if (!content.trim()) throw new HttpError(422, '通知内容不能为空');
     if (wecom.mode === 'webhook') {
       const parsed = validateSyncTargetUrl(wecom.webhookUrl, {
         label: '企业微信 Webhook 地址',
@@ -424,8 +441,8 @@ export function createWecomNotifier({ fetchImpl = globalThis.fetch, timeoutMs = 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          msgtype: 'markdown',
-          markdown: { content: markdown }
+          msgtype: 'text',
+          text: { content }
         })
       });
       if (!data || Number(data.errcode) !== 0) {
@@ -454,9 +471,9 @@ export function createWecomNotifier({ fetchImpl = globalThis.fetch, timeoutMs = 
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             touser: appCfg.toUser || '@all',
-            msgtype: 'markdown',
+            msgtype: 'text',
             agentid: Number(appCfg.agentId),
-            markdown: { content: markdown }
+            text: { content }
           })
         });
       };
@@ -794,8 +811,8 @@ export function createUpstreamSyncService({
         if (shouldSendWecomNotify(cfgSnapshot.wecom, record)) {
           try {
             const siteName = await loadSiteName().catch(() => 'MCII 节点共享');
-            const markdown = formatWecomMarkdown({ siteName, record });
-            await notifier.send({ wecom: cfgSnapshot.wecom, markdown, allowLocalOrigin });
+            const text = formatWecomText({ siteName, record });
+            await notifier.send({ wecom: cfgSnapshot.wecom, text, allowLocalOrigin });
             record.notifyStatus = 'sent';
             runtime.lastNotifyStatus = 'sent';
             runtime.lastNotifyAt = new Date().toISOString();
@@ -857,14 +874,14 @@ export function createUpstreamSyncService({
       throw new HttpError(422, '请先填写完整的企业微信 CorpID、数字 AgentID 与 Secret');
     }
     const siteName = await loadSiteName().catch(() => 'MCII 节点共享');
-    const markdown = [
-      `### ${siteName} · 企业微信通知测试`,
-      `> 状态：<font color="info">连通正常</font>`,
-      `> 模式：${mergedWecom.mode === 'webhook' ? '群机器人 Webhook' : '企业微信自建应用'}`,
-      `> 时间：${new Date().toISOString()}`
+    const text = [
+      `【${siteName} · 企业微信通知测试】`,
+      '状态：连通正常',
+      `模式：${mergedWecom.mode === 'webhook' ? '群机器人 Webhook' : '企业微信自建应用'}`,
+      `时间：${new Date().toISOString()}`
     ].join('\n');
     try {
-      await notifier.send({ wecom: mergedWecom, markdown, allowLocalOrigin });
+      await notifier.send({ wecom: mergedWecom, text, allowLocalOrigin });
       return { ok: true, message: '企业微信测试通知已送达' };
     } catch (err) {
       if (err instanceof HttpError) throw err;

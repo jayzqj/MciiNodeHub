@@ -8,7 +8,7 @@ import { isSealedText } from '../src/crypto.js';
 import {
   createUpstreamSyncService,
   createWecomNotifier,
-  formatWecomMarkdown,
+  formatWecomText,
   maskTokenDisplay,
   maskWebhookUrl,
   sealUpstreamSyncConfig,
@@ -139,10 +139,11 @@ test('wecom webhook and app modes handle token cache, 42001 retry, errors, and n
   assert.equal(shouldSendWecomNotify({ enabled: true, notifyOn: 'error_only' }, okChanged), false);
   assert.equal(shouldSendWecomNotify({ enabled: true, notifyOn: 'error_only' }, errRun), true);
 
-  const md = formatWecomMarkdown({ siteName: 'DemoHub', record: { ...okChanged, trigger: 'manual', durationMs: 3200, sourcesTotal: 100, sourcesChanged: 2, sourcesFailed: 0 } });
-  assert.ok(md.includes('DemoHub'));
-  assert.ok(md.includes('手动触发'));
-  assert.ok(md.includes('新增/更新入库：2 个'));
+  const txt = formatWecomText({ siteName: 'DemoHub', record: { ...okChanged, trigger: 'manual', durationMs: 3200, sourcesTotal: 100, sourcesChanged: 2, sourcesFailed: 0 } });
+  assert.ok(txt.includes('DemoHub'));
+  assert.ok(txt.includes('手动触发'));
+  assert.ok(txt.includes('新增/更新入库：2 个'));
+  assert.equal(/[#>]|<font/i.test(txt), false);
 
   // 2) webhook 成功与 errcode !== 0 失败脱敏
   const calls = [];
@@ -157,23 +158,26 @@ test('wecom webhook and app modes handle token cache, 42001 retry, errors, and n
   });
   await notifierWebhook.send({
     wecom: { mode: 'webhook', webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=good-key-1234' },
-    markdown: md
+    text: txt
   });
   assert.equal(calls.length, 1);
-  assert.equal(JSON.parse(calls[0].body).msgtype, 'markdown');
+  const webhookPayload = JSON.parse(calls[0].body);
+  assert.equal(webhookPayload.msgtype, 'text');
+  assert.equal(webhookPayload.text.content, txt);
   await assert.rejects(
     notifierWebhook.send({
       wecom: { mode: 'webhook', webhookUrl: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fail-key-secret' },
-      markdown: md
+      text: txt
     }),
     err => /invalid webhook key/.test(err.message) && !err.message.includes('fail-key-secret')
   );
 
-  // 3) app 模式：access_token 缓存 + 42001 自动刷新重试
+  // 3) app 模式：access_token 缓存 + 42001 自动刷新重试（同样使用纯文本 msgtype='text' 兼容个人微信查看）
   let getTokenCount = 0;
   let sendCount = 0;
+  let lastAppPayload = null;
   const notifierApp = createWecomNotifier({
-    fetchImpl: async url => {
+    fetchImpl: async (url, init) => {
       const u = String(url);
       if (u.includes('/cgi-bin/gettoken')) {
         getTokenCount++;
@@ -181,6 +185,7 @@ test('wecom webhook and app modes handle token cache, 42001 retry, errors, and n
       }
       if (u.includes('/cgi-bin/message/send')) {
         sendCount++;
+        lastAppPayload = JSON.parse(init.body);
         if (sendCount === 2) {
           // 模拟 token 提前失效，触发刷新重发
           return new Response(JSON.stringify({ errcode: 42001, errmsg: 'access_token expired' }), { status: 200 });
@@ -191,11 +196,13 @@ test('wecom webhook and app modes handle token cache, 42001 retry, errors, and n
     }
   });
   const appCfg = { mode: 'app', apiOrigin: 'https://qyapi.weixin.qq.com', corpId: 'ww123', agentId: '1000002', secret: 'sec123', toUser: '@all' };
-  await notifierApp.send({ wecom: appCfg, markdown: md });
+  await notifierApp.send({ wecom: appCfg, text: txt });
   assert.equal(getTokenCount, 1);
   assert.equal(sendCount, 1);
+  assert.equal(lastAppPayload.msgtype, 'text');
+  assert.equal(lastAppPayload.text.content, txt);
   // 第二次发送遇到 42001，应自动刷新 token 重试一次（总共 2 次 gettoken，3 次 send）
-  await notifierApp.send({ wecom: appCfg, markdown: md });
+  await notifierApp.send({ wecom: appCfg, text: txt });
   assert.equal(getTokenCount, 2);
   assert.equal(sendCount, 3);
 });
