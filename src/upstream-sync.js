@@ -363,10 +363,20 @@ function truncateUtf8Bytes(str, maxBytes = 1900) {
   return `${out}...`;
 }
 
+export function formatBeijingTime(value = new Date()) {
+  const d = value instanceof Date ? value : new Date(value);
+  const ts = Number.isNaN(d.getTime()) ? Date.now() : d.getTime();
+  // 固定东八区 (UTC+8)，输出 YYYY-MM-DD HH:mm:ss（不带时区后缀）
+  const bj = new Date(ts + 8 * 3600 * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  return `${bj.getUTCFullYear()}-${pad(bj.getUTCMonth() + 1)}-${pad(bj.getUTCDate())} ${pad(bj.getUTCHours())}:${pad(bj.getUTCMinutes())}:${pad(bj.getUTCSeconds())}`;
+}
+
 export function formatWecomText({ siteName = 'MCII 节点共享', record }) {
   const triggerText = record.trigger === 'manual' ? '手动触发' : '定时任务';
   const statusText = STATUS_LABELS[record.status] || record.status || '未知';
   const durationSec = Math.max(0, Math.round(Number(record.durationMs || 0) / 1000 * 10) / 10);
+  const timeText = formatBeijingTime(record.finishedAt || record.startedAt || new Date());
   const lines = [
     `【${siteName} · 源站同步结果】`,
     `状态：${statusText}`,
@@ -375,7 +385,8 @@ export function formatWecomText({ siteName = 'MCII 节点共享', record }) {
     `扫描来源：${Number(record.sourcesTotal || 0)} 个`,
     `新增/更新入库：${Number(record.importedCount || 0)} 个（检测变更 ${Number(record.sourcesChanged || 0)} 个）`,
     `目录对账：下架 ${Number(record.reconciledDisabled || 0)} 个 / 恢复 ${Number(record.reconciledRestored || 0)} 个`,
-    `失败来源：${Number(record.sourcesFailed || 0)} 个`
+    `失败来源：${Number(record.sourcesFailed || 0)} 个`,
+    `时间：${timeText}`
   ];
   if (record.error) {
     lines.push(`摘要：${String(record.error).slice(0, 180)}`);
@@ -878,7 +889,7 @@ export function createUpstreamSyncService({
       `【${siteName} · 企业微信通知测试】`,
       '状态：连通正常',
       `模式：${mergedWecom.mode === 'webhook' ? '群机器人 Webhook' : '企业微信自建应用'}`,
-      `时间：${new Date().toISOString()}`
+      `时间：${formatBeijingTime(new Date())}`
     ].join('\n');
     try {
       await notifier.send({ wecom: mergedWecom, text, allowLocalOrigin });

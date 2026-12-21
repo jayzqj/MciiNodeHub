@@ -8,6 +8,7 @@ import { isSealedText } from '../src/crypto.js';
 import {
   createUpstreamSyncService,
   createWecomNotifier,
+  formatBeijingTime,
   formatWecomText,
   maskTokenDisplay,
   maskWebhookUrl,
@@ -139,10 +140,12 @@ test('wecom webhook and app modes handle token cache, 42001 retry, errors, and n
   assert.equal(shouldSendWecomNotify({ enabled: true, notifyOn: 'error_only' }, okChanged), false);
   assert.equal(shouldSendWecomNotify({ enabled: true, notifyOn: 'error_only' }, errRun), true);
 
-  const txt = formatWecomText({ siteName: 'DemoHub', record: { ...okChanged, trigger: 'manual', durationMs: 3200, sourcesTotal: 100, sourcesChanged: 2, sourcesFailed: 0 } });
+  assert.equal(formatBeijingTime('2026-12-21T08:28:21.456Z'), '2026-12-21 16:28:21');
+  const txt = formatWecomText({ siteName: 'DemoHub', record: { ...okChanged, trigger: 'manual', durationMs: 3200, sourcesTotal: 100, sourcesChanged: 2, sourcesFailed: 0, finishedAt: '2026-12-21T08:28:21.000Z' } });
   assert.ok(txt.includes('DemoHub'));
   assert.ok(txt.includes('手动触发'));
   assert.ok(txt.includes('新增/更新入库：2 个'));
+  assert.ok(txt.includes('时间：2026-12-21 16:28:21'));
   assert.equal(/[#>]|<font/i.test(txt), false);
 
   // 2) webhook 成功与 errcode !== 0 失败脱敏
