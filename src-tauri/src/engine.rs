@@ -446,6 +446,18 @@ impl Engine {
         }
     }
 
+    pub async fn wait_test_idle(&self) -> Result<(), String> {
+        self.cancel_test().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.test_cancel.lock().await.is_some() {
+            if Instant::now() >= deadline {
+                return Err("等待在途测速任务停止超时，请稍后再切换保存位置".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
     async fn run_batches<F, R>(
         &self,
         nodes: &[NormalizedNode],
@@ -846,7 +858,7 @@ pub struct IpQuality {
 async fn probe_exit_json(client: &reqwest::Client, url: &str) -> Option<Value> {
     let mut response = client
         .get(url)
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .ok()?
@@ -1039,15 +1051,27 @@ mod quality_tests {
         assert_eq!(country2, None);
         assert_eq!(ip2.as_deref(), Some("2001:db8::9"));
     }
+
+    #[test]
+    fn parse_plain_ip_response_handles_whitespace_and_invalid_body() {
+        assert_eq!(
+            super::parse_plain_ip_response(" 203.0.113.8\n").as_deref(),
+            Some("203.0.113.8")
+        );
+        assert_eq!(
+            super::parse_plain_ip_response("::ffff:198.51.100.12\r\n").as_deref(),
+            Some("198.51.100.12")
+        );
+        assert_eq!(super::parse_plain_ip_response("<html>error</html>"), None);
+    }
 }
 
-async fn exit_trace(client: &reqwest::Client) -> (Option<String>, Option<String>) {
-    let response = match client
-        .get("https://www.cloudflare.com/cdn-cgi/trace")
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    {
+fn parse_plain_ip_response(body: &str) -> Option<String> {
+    canonicalize_ip(body)
+}
+
+async fn fetch_trace_url(client: &reqwest::Client, url: &str, timeout: Duration) -> (Option<String>, Option<String>) {
+    let response = match client.get(url).timeout(timeout).send().await {
         Ok(r) => match r.error_for_status() {
             Ok(ok) => ok,
             Err(_) => return (None, None),
@@ -1071,6 +1095,53 @@ async fn exit_trace(client: &reqwest::Client) -> (Option<String>, Option<String>
     parse_exit_trace(trace)
 }
 
+async fn exit_trace(client: &reqwest::Client) -> (Option<String>, Option<String>) {
+    fetch_trace_url(
+        client,
+        "https://www.cloudflare.com/cdn-cgi/trace",
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn fallback_exit_ip(client: &reqwest::Client) -> (Option<String>, Option<String>) {
+    let (mut country, mut ip) = fetch_trace_url(
+        client,
+        "https://1.1.1.1/cdn-cgi/trace",
+        Duration::from_millis(3500),
+    )
+    .await;
+    if ip.is_none() {
+        if let Ok(resp) = client
+            .get("https://api.ipify.org")
+            .timeout(Duration::from_millis(3500))
+            .send()
+            .await
+        {
+            if let Ok(mut ok) = resp.error_for_status() {
+                let mut body = Vec::new();
+                let mut valid_size = true;
+                while let Ok(Some(chunk)) = ok.chunk().await {
+                    if body.len() + chunk.len() > 256 {
+                        valid_size = false;
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                if valid_size {
+                    if let Ok(text) = std::str::from_utf8(&body) {
+                        ip = parse_plain_ip_response(text);
+                    }
+                }
+            }
+        }
+    }
+    if country.as_deref().is_some_and(|c| matches!(c, "XX" | "ZZ")) {
+        country = None;
+    }
+    (country, ip)
+}
+
 fn node_client(port: u16, password: &str) -> Option<reqwest::Client> {
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
         .ok()?
@@ -1078,7 +1149,7 @@ fn node_client(port: u16, password: &str) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(6))
         .build()
         .ok()
 }
@@ -1171,6 +1242,15 @@ async fn measure_one(
                 }
                 if result.exit_ip.is_none() {
                     result.exit_ip = trace_ip;
+                }
+                if result.exit_ip.is_none() {
+                    let (fb_country, fb_ip) = fallback_exit_ip(&client).await;
+                    if result.exit_ip.is_none() {
+                        result.exit_ip = fb_ip;
+                    }
+                    if result.exit_country.is_none() {
+                        result.exit_country = fb_country;
+                    }
                 }
             }
         }

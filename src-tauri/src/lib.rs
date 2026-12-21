@@ -43,7 +43,7 @@ use url::Url;
 use api::{
     api_json, api_request, api_request_checked, apply_window_theme, build_http_client,
     resolve_data_dir, resolve_origin_from_settings, restore_appearance, restore_session_for,
-    restore_settings, save_session, save_settings, set_appearance, validate_uuid, AppState,
+    restore_settings, save_session, set_appearance, validate_uuid, AppState,
     DesktopSettings,
 };
 use all_nodes::AllNodesManager;
@@ -757,7 +757,10 @@ async fn mcii_settings_set(
     state: State<'_, AppState>,
     input: DesktopSettings,
 ) -> Result<DesktopSettings, String> {
-    save_settings(&state, input).await
+    crate::api::update_settings(&state, move |current| {
+        crate::api::merge_settings_preserve_extensions(current, input)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1611,7 +1614,14 @@ pub fn run() {
             all_nodes::mcii_all_nodes_get_results,
             all_nodes::mcii_all_nodes_clear_results,
             profiles_local::mcii_local_composition_yaml,
-            profiles_local::mcii_pack_private_subscription
+            profiles_local::mcii_pack_private_subscription,
+            all_nodes::mcii_all_nodes_storage_info,
+            all_nodes::mcii_all_nodes_storage_open,
+            all_nodes::mcii_all_nodes_storage_pick,
+            all_nodes::mcii_all_nodes_storage_set,
+            all_nodes::mcii_mirror_sync_info,
+            all_nodes::mcii_mirror_sync_save,
+            all_nodes::mcii_mirror_sync_trigger
         ])
         .build(tauri::generate_context!())
         .expect("构建 Tauri 应用失败");

@@ -414,6 +414,289 @@
   gap: 12px;
 }
 
+/* Settings: Local Node Storage Location Card */
+.an-storage-current-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.an-storage-path-box {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  min-width: 0;
+}
+.an-storage-path-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+  width: 100%;
+}
+.an-storage-quick-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.an-storage-edit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.an-storage-edit-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Header Mirror Sync Status Pill Button */
+.an-mirror-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.an-mirror-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex: none;
+}
+.an-mirror-btn.is-linked {
+  border-color: var(--tint-border);
+  background: var(--tint);
+  color: var(--accent);
+}
+.an-mirror-btn.is-linked .an-mirror-dot {
+  background: var(--success);
+}
+.an-mirror-btn.is-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-surface);
+  color: var(--warn);
+}
+.an-mirror-btn.is-warn .an-mirror-dot {
+  background: var(--warn);
+}
+
+/* Settings: Mirror Sync to Self-Hosted Server Card */
+#settings-mirror-sync-block .settings-card-head-inline {
+  align-items: flex-start;
+  flex-wrap: nowrap;
+}
+#settings-mirror-sync-block .settings-card-head-inline > div {
+  flex: 1;
+  min-width: 0;
+}
+#settings-mirror-pill {
+  flex: none;
+}
+.an-mirror-switches {
+  display: grid;
+  gap: 8px;
+}
+.an-mirror-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+}
+.an-mirror-switch-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.an-mirror-switch-copy strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.an-mirror-switch-copy small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.an-mirror-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.an-mirror-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.an-mirror-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+.an-mirror-actions .an-mirror-clear-btn {
+  margin-left: auto;
+}
+@media (max-width: 680px) {
+  .an-mirror-form-grid { grid-template-columns: 1fr; }
+  .an-mirror-actions .an-mirror-clear-btn { margin-left: 0; }
+}
+
+/* All-Nodes Card: Permanent Exit IP + Entry Server Strip */
+.an-node-endpoints {
+  display: grid;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  min-width: 0;
+}
+.an-ep-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 21px;
+}
+.an-ep-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+.an-ep-val-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.an-ep-ip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--success-line);
+  background: var(--success-surface);
+  color: var(--success);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 650;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.an-ep-ip-btn:hover {
+  filter: brightness(1.06);
+}
+.an-ep-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px dashed var(--field-line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.an-ep-action-btn:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--tint);
+}
+.an-ep-action-btn.is-retest {
+  border-style: solid;
+  border-color: var(--warn-line);
+  background: var(--warn-surface);
+  color: var(--warn);
+}
+.an-ep-action-btn.is-retest:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+.an-ep-status {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.an-ep-status.is-testing {
+  color: var(--accent);
+  animation: anPulseText 1.2s ease-in-out infinite;
+}
+.an-ep-status.is-fail {
+  color: var(--danger);
+  opacity: 0.88;
+}
+@keyframes anPulseText {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.an-ep-entry {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  min-width: 0;
+}
+
+/* Compose Compact Node Card Exit IP Chip */
+.an-compose-exitip-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--success-line);
+  background: var(--success-surface);
+  color: var(--success);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.an-compose-exitip-chip:hover {
+  filter: brightness(1.06);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .an-ep-status.is-testing { animation: none !important; }
+}
+
 /* Spacious All-Nodes Country Picker (full country names without ellipsis truncation) */
 #an-country-picker-panel {
   width: min(840px, calc(100vw - 272px));
@@ -439,5 +722,7 @@
   .an-ops-right { width: 100%; }
   .an-status-seg { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .an-status-seg .seg-btn { text-align: center; }
-  .settings-api-origin-row { grid-template-columns: 1fr; }
+  .settings-api-origin-row,
+  .an-storage-current-row,
+  .an-storage-edit-row { grid-template-columns: 1fr; }
 }

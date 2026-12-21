@@ -162,6 +162,19 @@ if (!window.mcii && window.__TAURI__?.core?.invoke) {
       nodeIds: Array.isArray(nodeIds) ? nodeIds.map(String) : null
     });
   api.allNodesClearResults = () => invoke('mcii_all_nodes_clear_results');
+  api.allNodesStorageInfo = () => invoke('mcii_all_nodes_storage_info');
+  api.allNodesStorageOpen = (scope = 'active') =>
+    invoke('mcii_all_nodes_storage_open', { scope: String(scope || 'active') });
+  api.allNodesStoragePick = () => invoke('mcii_all_nodes_storage_pick');
+  api.allNodesStorageSet = ({ customDir = null, migrate = true } = {}) =>
+    invoke('mcii_all_nodes_storage_set', {
+      customDir: customDir === null || customDir === undefined ? null : String(customDir),
+      migrate: Boolean(migrate)
+    });
+  api.mirrorSyncInfo = () => invoke('mcii_mirror_sync_info');
+  api.mirrorSyncSave = (input = {}) => invoke('mcii_mirror_sync_save', { input });
+  api.mirrorSyncTrigger = ({ force = false } = {}) =>
+    invoke('mcii_mirror_sync_trigger', { force: Boolean(force) });
   api.localCompositionYaml = ({ profileId = 0, nodes = [] } = {}) =>
     invoke('mcii_local_composition_yaml', {
       profileId: Number(profileId) || 0,

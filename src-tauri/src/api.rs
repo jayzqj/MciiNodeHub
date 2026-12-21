@@ -23,6 +23,26 @@ struct AppearanceFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct MirrorSyncConfig {
+    pub enabled: bool,
+    pub origin: Option<String>,
+    pub sync_upstream_token: bool,
+    pub admin_username: Option<String>,
+}
+
+impl Default for MirrorSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            origin: None,
+            sync_upstream_token: true,
+            admin_username: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct DesktopSettings {
     pub test_concurrency: usize,
     pub mixed_port: u16,
@@ -33,6 +53,10 @@ pub struct DesktopSettings {
     pub auto_check_update: bool,
     #[serde(default)]
     pub api_origin: Option<String>,
+    #[serde(default)]
+    pub nodes_cache_dir: Option<String>,
+    #[serde(default)]
+    pub mirror_sync: Option<MirrorSyncConfig>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -55,6 +79,8 @@ impl Default for DesktopSettings {
             update_repo: crate::updater::DEFAULT_REPO.to_string(),
             auto_check_update: true,
             api_origin: None,
+            nodes_cache_dir: None,
+            mirror_sync: None,
         }
     }
 }
@@ -111,7 +137,167 @@ impl DesktopSettings {
                 self.api_origin = None;
             }
         }
+        self.nodes_cache_dir = sanitize_nodes_cache_dir(self.nodes_cache_dir.as_deref());
+        if let Some(mut ms) = self.mirror_sync.take() {
+            ms.origin = ms.origin.as_deref().and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                normalize_api_origin(trimmed)
+                    .ok()
+                    .filter(|u| !is_default_origin(u))
+                    .map(|u| u.origin().ascii_serialization())
+            });
+            ms.admin_username = ms
+                .admin_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(120).collect());
+            if ms.origin.is_none() {
+                ms.enabled = false;
+            }
+            self.mirror_sync = Some(ms);
+        }
         self
+    }
+}
+
+pub fn is_drive_or_fs_root(path: &Path) -> bool {
+    !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+pub fn sanitize_nodes_cache_dir(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        || is_drive_or_fs_root(path)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn is_same_dir_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = resolved.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+        let trimmed = s.trim_end_matches('\\');
+        if cfg!(windows) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+pub fn merge_settings_preserve_extensions(
+    current: &DesktopSettings,
+    mut incoming: DesktopSettings,
+) -> DesktopSettings {
+    if incoming.api_origin.is_none() {
+        incoming.api_origin = current.api_origin.clone();
+    }
+    if incoming.nodes_cache_dir.is_none() {
+        incoming.nodes_cache_dir = current.nodes_cache_dir.clone();
+    }
+    if incoming.mirror_sync.is_none() {
+        incoming.mirror_sync = current.mirror_sync.clone();
+    }
+    incoming.sanitized()
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_nodes_cache_dir_rejects_relative_empty_and_drive_root() {
+        assert_eq!(sanitize_nodes_cache_dir(None), None);
+        assert_eq!(sanitize_nodes_cache_dir(Some("   ")), None);
+        assert_eq!(sanitize_nodes_cache_dir(Some("relative/path")), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(sanitize_nodes_cache_dir(Some(r"C:\")), None);
+            assert_eq!(sanitize_nodes_cache_dir(Some(r"C:\foo\..")), None);
+            assert_eq!(
+                sanitize_nodes_cache_dir(Some(r" D:\MCII-Nodes ")),
+                Some(r"D:\MCII-Nodes".to_string())
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(sanitize_nodes_cache_dir(Some("/")), None);
+            assert_eq!(sanitize_nodes_cache_dir(Some("/tmp/..")), None);
+            assert_eq!(
+                sanitize_nodes_cache_dir(Some(" /var/tmp/mcii-nodes ")),
+                Some("/var/tmp/mcii-nodes".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn merge_settings_preserves_extended_fields_when_omitted() {
+        let current = DesktopSettings {
+            test_concurrency: 32,
+            api_origin: Some("https://custom.example.com".into()),
+            nodes_cache_dir: Some(if cfg!(windows) {
+                r"D:\MCII-Cache".into()
+            } else {
+                "/tmp/mcii-cache".into()
+            }),
+            mirror_sync: Some(MirrorSyncConfig {
+                enabled: true,
+                origin: Some("https://mirror.example.com".into()),
+                sync_upstream_token: true,
+                admin_username: Some("admin".into()),
+            }),
+            ..Default::default()
+        };
+        let incoming = DesktopSettings {
+            test_concurrency: 48,
+            api_origin: None,
+            nodes_cache_dir: None,
+            mirror_sync: None,
+            ..Default::default()
+        };
+        let merged = merge_settings_preserve_extensions(&current, incoming);
+        assert_eq!(merged.test_concurrency, 48);
+        assert_eq!(merged.api_origin.as_deref(), Some("https://custom.example.com"));
+        assert_eq!(merged.nodes_cache_dir, current.nodes_cache_dir);
+        let ms = merged.mirror_sync.unwrap();
+        assert!(ms.enabled);
+        assert_eq!(ms.origin.as_deref(), Some("https://mirror.example.com"));
+        assert_eq!(ms.admin_username.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn save_mirror_admin_session_ignores_not_found_on_clear() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!("mcii-mirror-clear-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            let origin = Url::parse("https://hub.example.com").unwrap();
+            assert!(save_mirror_admin_session(&tmp, &origin, None).await.is_ok());
+
+            // Blocking target path with a directory causes non-NotFound error
+            let blocker = mirror_admin_session_path(&tmp, &origin);
+            std::fs::create_dir_all(&blocker).unwrap();
+            assert!(save_mirror_admin_session(&tmp, &origin, None).await.is_err());
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
     }
 }
 
@@ -311,6 +497,68 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     Ok(cipher.to_vec())
 }
 
+static MIRROR_SESSION_MUTEX: Mutex<()> = Mutex::const_new(());
+
+pub fn mirror_admin_session_path(data_dir: &Path, origin: &Url) -> PathBuf {
+    data_dir.join(format!("mirror-admin-{}.enc", origin_hash12(origin)))
+}
+
+fn read_standalone_mirror_session(data_dir: &Path, origin: &Url) -> Option<String> {
+    let primary = mirror_admin_session_path(data_dir, origin);
+    let bytes = std::fs::read(&primary).ok()?;
+    let plain = dpapi_unprotect(&bytes).ok()?;
+    let token = String::from_utf8(plain).ok()?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+pub fn restore_mirror_admin_session(data_dir: &Path, origin: &Url) -> Option<String> {
+    if let Some(token) = read_standalone_mirror_session(data_dir, origin) {
+        return Some(token);
+    }
+    if !is_default_origin(origin) {
+        return restore_session_for(data_dir, origin);
+    }
+    None
+}
+
+pub async fn save_mirror_admin_session(
+    data_dir: &Path,
+    origin: &Url,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let _guard = MIRROR_SESSION_MUTEX.lock().await;
+    let path = mirror_admin_session_path(data_dir, origin);
+    match token {
+        None => match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("清理自建服管理员会话失败: {e}")),
+        },
+        Some(value) => {
+            let encrypted = dpapi_protect(value.as_bytes())?;
+            tokio::fs::write(path, encrypted)
+                .await
+                .map_err(|e| format!("保存自建服管理员会话失败: {e}"))
+        }
+    }
+}
+
+pub async fn clear_mirror_admin_session_if_matches(
+    data_dir: &Path,
+    origin: &Url,
+    expected_token: &str,
+) {
+    let _guard = MIRROR_SESSION_MUTEX.lock().await;
+    if read_standalone_mirror_session(data_dir, origin).as_deref() == Some(expected_token) {
+        let path = mirror_admin_session_path(data_dir, origin);
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+}
+
 pub fn restore_session_for(data_dir: &Path, origin: &Url) -> Option<String> {
     let bytes = std::fs::read(session_path_for(data_dir, origin)).ok()?;
     let plain = dpapi_unprotect(&bytes).ok()?;
@@ -363,20 +611,36 @@ pub fn restore_settings(data_dir: &Path) -> DesktopSettings {
     DesktopSettings::default()
 }
 
-pub async fn save_settings(state: &AppState, next: DesktopSettings) -> Result<DesktopSettings, String> {
-    let clean = next.sanitized();
+static SETTINGS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub async fn update_settings<F>(state: &AppState, mutator: F) -> Result<DesktopSettings, String>
+where
+    F: FnOnce(&DesktopSettings) -> DesktopSettings,
+{
+    let mut guard = state.settings.lock().await;
+    let clean = mutator(&guard).sanitized();
+    let seq = SETTINGS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file = state.data_dir.join("settings.json");
-    let tmp = state.data_dir.join("settings.json.tmp");
+    let tmp = state
+        .data_dir
+        .join(format!("settings.json.{}-{seq}.tmp", std::process::id()));
     let payload = serde_json::to_string_pretty(&clean)
         .map_err(|e| format!("序列化设置失败: {e}"))?;
-    tokio::fs::write(&tmp, payload)
-        .await
-        .map_err(|e| format!("写入设置失败: {e}"))?;
-    tokio::fs::rename(&tmp, &file)
-        .await
-        .map_err(|e| format!("更新设置失败: {e}"))?;
-    *state.settings.lock().await = clean.clone();
+    if let Err(e) = tokio::fs::write(&tmp, payload).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("写入设置失败: {e}"));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &file).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("更新设置失败: {e}"));
+    }
+    *guard = clean.clone();
     Ok(clean)
+}
+
+#[allow(dead_code)]
+pub async fn save_settings(state: &AppState, next: DesktopSettings) -> Result<DesktopSettings, String> {
+    update_settings(state, move |_| next).await
 }
 
 pub fn apply_window_theme(window: &WebviewWindow, theme: &str) {

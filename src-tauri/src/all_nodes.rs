@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{watch, Mutex, Semaphore};
 use url::Url;
 
 use crate::api::{
-    api_json, api_request_checked, default_origin_url, is_default_origin, normalize_api_origin,
-    origin_hash12, restore_session_for, save_settings, AppState,
+    api_json, api_request_checked, default_origin_url, is_default_origin, is_drive_or_fs_root,
+    is_same_dir_path, normalize_api_origin, origin_hash12, restore_mirror_admin_session,
+    restore_session_for, sanitize_nodes_cache_dir, save_mirror_admin_session, update_settings,
+    AppState, MirrorSyncConfig,
 };
 use crate::engine::{canonicalize_ip, now_ms, IpQuality, ProgressEvent, TestResult};
 use crate::nodes::NormalizedNode;
@@ -405,9 +407,19 @@ pub struct AllNodesManager {
     index: Mutex<Option<Arc<AllNodesIndex>>>,
     results: Mutex<ResultsStore>,
     results_flush_lock: Mutex<()>,
+    storage_migrate_lock: tokio::sync::RwLock<()>,
+    migrating: std::sync::atomic::AtomicBool,
     sync_cancel: Mutex<Option<watch::Sender<bool>>>,
     active_user: Mutex<Option<(String, String)>>, // (origin_hash, user_id)
     context_gen: AtomicU64,
+}
+
+struct MigrateFlagGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for MigrateFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl AllNodesManager {
@@ -416,10 +428,26 @@ impl AllNodesManager {
             index: Mutex::new(None),
             results: Mutex::new(ResultsStore::new()),
             results_flush_lock: Mutex::new(()),
+            storage_migrate_lock: tokio::sync::RwLock::new(()),
+            migrating: std::sync::atomic::AtomicBool::new(false),
             sync_cancel: Mutex::new(None),
             active_user: Mutex::new(None),
             context_gen: AtomicU64::new(1),
         }
+    }
+
+    fn enter_non_migrating(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, String> {
+        if self.migrating.load(Ordering::SeqCst) {
+            return Err("正在迁移节点保存位置，请稍候重试".to_string());
+        }
+        let guard = self
+            .storage_migrate_lock
+            .try_read()
+            .map_err(|_| "正在迁移节点保存位置，请稍候重试".to_string())?;
+        if self.migrating.load(Ordering::SeqCst) {
+            return Err("正在迁移节点保存位置，请稍候重试".to_string());
+        }
+        Ok(guard)
     }
 
     pub async fn reset_context(&self) {
@@ -443,12 +471,70 @@ impl AllNodesManager {
         }
     }
 
+    pub async fn wait_sync_idle(&self) -> Result<(), String> {
+        self.cancel_sync().await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.sync_cancel.lock().await.is_some() {
+            if Instant::now() >= deadline {
+                return Err("等待在途节点同步停止超时，请稍后再切换保存位置".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+
+    async fn flush_dirty_into_base_holding_lock(&self, base_dir: &Path) -> Result<(), String> {
+        let (target_path, snapshot) = {
+            let store = self.results.lock().await;
+            if store.dirty_since_flush == 0 || store.origin_hash.is_empty() || store.user_id.is_empty() {
+                return Ok(());
+            }
+            let root = Self::cache_root(base_dir, &store.origin_hash);
+            let path = Self::results_path(&root, &store.user_id);
+            let map = store.map.clone();
+            (path, map)
+        };
+        tokio::task::spawn_blocking(move || write_results_file(&target_path, &snapshot))
+            .await
+            .map_err(|e| format!("迁移前刷盘失败: {e}"))??;
+        let mut store = self.results.lock().await;
+        store.dirty_since_flush = 0;
+        store.last_flush = Instant::now();
+        Ok(())
+    }
+
+    async fn clear_memory_context_holding_flush_lock(&self) {
+        *self.index.lock().await = None;
+        *self.active_user.lock().await = None;
+        let mut store = self.results.lock().await;
+        store.origin_hash.clear();
+        store.user_id.clear();
+        store.map.clear();
+        store.dirty_since_flush = 0;
+    }
+
     async fn is_syncing(&self) -> bool {
         self.sync_cancel.lock().await.is_some()
     }
 
-    fn cache_root(data_dir: &Path, origin_hash: &str) -> PathBuf {
-        data_dir.join("all-nodes-cache").join(origin_hash)
+    fn default_base_dir(data_dir: &Path) -> PathBuf {
+        data_dir.join("all-nodes-cache")
+    }
+
+    async fn effective_base_dir(state: &AppState) -> (PathBuf, PathBuf, bool) {
+        let default_dir = Self::default_base_dir(&state.data_dir);
+        let custom_opt = state.settings.lock().await.nodes_cache_dir.clone();
+        if let Some(clean) = sanitize_nodes_cache_dir(custom_opt.as_deref()) {
+            let custom_path = PathBuf::from(&clean);
+            if !is_same_dir_path(&custom_path, &default_dir) {
+                return (custom_path, default_dir, true);
+            }
+        }
+        (default_dir.clone(), default_dir, false)
+    }
+
+    fn cache_root(base_dir: &Path, origin_hash: &str) -> PathBuf {
+        base_dir.join(origin_hash)
     }
 
     fn sources_dir(root: &Path, user_id: &str) -> PathBuf {
@@ -473,17 +559,18 @@ impl AllNodesManager {
             }
             state.effective_origin()
         };
+        let (base_dir, _, _) = Self::effective_base_dir(state).await;
         let ohash = origin_hash12(&origin);
         if let Some((cached_ohash, cached_uid)) = self.active_user.lock().await.clone() {
             if cached_ohash == ohash && self.context_gen.load(Ordering::SeqCst) == gen_before {
-                let root = Self::cache_root(&state.data_dir, &ohash);
+                let root = Self::cache_root(&base_dir, &ohash);
                 return Ok((ohash, cached_uid, root));
             }
         }
         let me = api_json(state, Method::GET, "/api/me", None).await?;
         let user_id = value_id_to_string(me.get("id"))
             .ok_or_else(|| "无法获取当前账号 ID".to_string())?;
-        let root = Self::cache_root(&state.data_dir, &ohash);
+        let root = Self::cache_root(&base_dir, &ohash);
         {
             let mut active = self.active_user.lock().await;
             if self.context_gen.load(Ordering::SeqCst) != gen_before {
@@ -669,6 +756,7 @@ impl AllNodesManager {
         state: &AppState,
         entries: Vec<StoredTestResult>,
     ) -> Result<usize, String> {
+        let _mig_guard = self.enter_non_migrating()?;
         let ctx = self.capture_context(state).await?;
         let _flush_guard = self.results_flush_lock.lock().await;
         let (count, flushed_dirty, to_write) = {
@@ -758,6 +846,7 @@ impl AllNodesManager {
     }
 
     pub async fn clear_results(&self, state: &AppState) -> Result<(), String> {
+        let _mig_guard = self.enter_non_migrating()?;
         let ctx = self.capture_context(state).await?;
         let _flush_guard = self.results_flush_lock.lock().await;
         let path = Self::results_path(&ctx.root, &ctx.user_id);
@@ -783,6 +872,7 @@ impl AllNodesManager {
         state: &AppState,
         force: bool,
     ) -> Result<AllNodesSyncSummary, String> {
+        let _mig_guard = self.enter_non_migrating()?;
         let ctx = self.capture_context(state).await?;
         let sources_dir = Self::sources_dir(&ctx.root, &ctx.user_id);
         tokio::fs::create_dir_all(&sources_dir)
@@ -1154,6 +1244,7 @@ impl AllNodesManager {
         scope: &str,
         row_keys: Option<Vec<String>>,
     ) -> Result<AllNodesTestResponse, String> {
+        let _mig_guard = self.enter_non_migrating()?;
         let ctx = self.capture_context(state).await?;
         let index = self
             .ensure_index_loaded(&ctx.root, &ctx.origin_hash, &ctx.user_id)
@@ -2594,13 +2685,17 @@ pub async fn mcii_api_origin_set(state: State<'_, AppState>, origin: String) -> 
     let _ = state.engine.cancel_test().await;
     let _ = state.all_nodes.cancel_sync().await;
 
-    let mut next_settings = state.settings.lock().await.clone();
-    next_settings.api_origin = if is_custom {
+    let origin_setting = if is_custom {
         Some(next_origin_str.clone())
     } else {
         None
     };
-    save_settings(&state, next_settings).await?;
+    update_settings(&state, move |current| {
+        let mut next = current.clone();
+        next.api_origin = origin_setting;
+        next
+    })
+    .await?;
 
     let restored = restore_session_for(&state.data_dir, &next_url);
     let has_session = restored.is_some();
@@ -2713,6 +2808,732 @@ pub async fn mcii_all_nodes_get_results(
 #[tauri::command]
 pub async fn mcii_all_nodes_clear_results(state: State<'_, AppState>) -> Result<(), String> {
     state.all_nodes.clear_results(&state).await
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllNodesStorageInfo {
+    pub base_dir: String,
+    pub default_base_dir: String,
+    pub active_dir: String,
+    pub is_custom: bool,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrated_files: Option<u64>,
+}
+
+const STORAGE_WALK_MAX_DEPTH: usize = 6;
+
+fn compute_dir_stats(base_dir: &Path, max_depth: usize) -> (u64, u64) {
+    if !base_dir.exists() {
+        return (0, 0);
+    }
+    let mut file_count = 0u64;
+    let mut total_bytes = 0u64;
+    let mut stack = vec![(base_dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+            } else if meta.is_file() {
+                file_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (file_count, total_bytes)
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc_rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{unc_rest}"))
+    } else if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn validate_custom_storage_dir(
+    raw: &str,
+    engine_dir: &Path,
+    default_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.is_absolute() || is_drive_or_fs_root(&target) {
+        return Err("请选择有效的绝对文件夹路径（不能直接使用盘符根目录）".to_string());
+    }
+    let engine_canon = std::fs::canonicalize(engine_dir).unwrap_or_else(|_| engine_dir.to_path_buf());
+    // Check nearest existing ancestor BEFORE creating directories
+    let mut probe_ancestor = target.as_path();
+    while !probe_ancestor.exists() {
+        match probe_ancestor.parent() {
+            Some(parent) => probe_ancestor = parent,
+            None => break,
+        }
+    }
+    if let Ok(anc_canon) = std::fs::canonicalize(probe_ancestor) {
+        if is_same_dir_path(&anc_canon, &engine_canon) || anc_canon.starts_with(&engine_canon) {
+            return Err("保存位置不能指向程序核心（Mihomo）目录".to_string());
+        }
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("保存位置路径不能包含 .. 上级跳转".to_string());
+    }
+    std::fs::create_dir_all(&target).map_err(|e| format!("无法创建目标目录: {e}"))?;
+    let real_target =
+        std::fs::canonicalize(&target).map_err(|e| format!("无法解析目标目录路径: {e}"))?;
+    if is_drive_or_fs_root(&real_target) {
+        return Err("请选择有效的绝对文件夹路径（不能直接使用盘符根目录）".to_string());
+    }
+    if is_same_dir_path(&real_target, default_dir) {
+        return Ok(None);
+    }
+    if is_same_dir_path(&real_target, &engine_canon) || real_target.starts_with(&engine_canon) {
+        return Err("保存位置不能指向程序核心（Mihomo）目录".to_string());
+    }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = real_target.join(format!(".mcii-write-probe-{}-{seq}", std::process::id()));
+    std::fs::write(&probe, b"ok").map_err(|e| format!("目标目录不可写: {e}"))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(Some(strip_windows_verbatim_prefix(&real_target)))
+}
+
+fn is_migratable_cache_file(rel: &Path) -> bool {
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    match parts.as_slice() {
+        // {origin_hash}/catalog-user-*.json or test-results-user-*.json
+        [_origin, file] => {
+            (file.starts_with("catalog-user-") || file.starts_with("test-results-user-"))
+                && file.ends_with(".json")
+        }
+        // {origin_hash}/user-{uid}/sources/*.json
+        [_origin, user_dir, sources_dir, file] => {
+            user_dir.starts_with("user-")
+                && *sources_dir == "sources"
+                && file.ends_with(".json")
+        }
+        _ => false,
+    }
+}
+
+fn migrate_cache_files(old_base: &Path, new_base: &Path) -> Result<u64, String> {
+    if !old_base.exists() || is_same_dir_path(old_base, new_base) {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(new_base).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let mut migrated = 0u64;
+    let mut stack = vec![(old_base.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("读取旧缓存目录失败（{}）: {e}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("读取旧缓存目录项失败: {e}"))?;
+            let src = entry.path();
+            let meta = std::fs::symlink_metadata(&src)
+                .map_err(|e| format!("读取旧缓存文件信息失败（{}）: {e}", src.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < 4 {
+                    stack.push((src, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(rel) = src.strip_prefix(old_base) else {
+                continue;
+            };
+            if !is_migratable_cache_file(rel) {
+                continue;
+            }
+            let dst = new_base.join(rel);
+            let should_copy = match std::fs::metadata(&dst) {
+                Ok(dst_meta) => {
+                    match (meta.modified(), dst_meta.modified()) {
+                        (Ok(src_m), Ok(dst_m)) => src_m > dst_m,
+                        _ => false,
+                    }
+                }
+                Err(_) => true,
+            };
+            if !should_copy {
+                continue;
+            }
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建迁移子目录失败: {e}"))?;
+            }
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let file_name = dst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cache.json");
+            let tmp = dst.with_file_name(format!("{file_name}.{}-{seq}.tmp", std::process::id()));
+            if let Err(e) = std::fs::copy(&src, &tmp) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("复制缓存文件失败: {e}"));
+            }
+            if let Err(e) = std::fs::rename(&tmp, &dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("提交迁移文件失败: {e}"));
+            }
+            migrated += 1;
+        }
+    }
+    Ok(migrated)
+}
+
+async fn resolve_storage_active_dir(state: &AppState, base_dir: &Path) -> PathBuf {
+    let (current_origin, logged_in) = {
+        let guard = state.session.lock().await;
+        (state.effective_origin(), guard.is_some())
+    };
+    if !logged_in {
+        return base_dir.to_path_buf();
+    }
+    let ohash = origin_hash12(&current_origin);
+    if let Some((cached_ohash, cached_uid)) = state.all_nodes.active_user.lock().await.clone() {
+        if cached_ohash == ohash {
+            return base_dir
+                .join(&ohash)
+                .join(format!("user-{}", safe_file_token(&cached_uid)));
+        }
+    }
+    base_dir.join(ohash)
+}
+
+async fn build_storage_info(
+    state: &AppState,
+    migrated_files: Option<u64>,
+) -> AllNodesStorageInfo {
+    let (base_dir, default_base_dir, is_custom) = AllNodesManager::effective_base_dir(state).await;
+    let active_dir = resolve_storage_active_dir(state, &base_dir).await;
+    let stats_dir = base_dir.clone();
+    let (file_count, total_bytes) =
+        tokio::task::spawn_blocking(move || compute_dir_stats(&stats_dir, STORAGE_WALK_MAX_DEPTH))
+            .await
+            .unwrap_or((0, 0));
+    AllNodesStorageInfo {
+        base_dir: base_dir.to_string_lossy().into_owned(),
+        default_base_dir: default_base_dir.to_string_lossy().into_owned(),
+        active_dir: active_dir.to_string_lossy().into_owned(),
+        is_custom,
+        file_count,
+        total_bytes,
+        migrated_files,
+    }
+}
+
+#[tauri::command]
+pub async fn mcii_all_nodes_storage_info(
+    state: State<'_, AppState>,
+) -> Result<AllNodesStorageInfo, String> {
+    Ok(build_storage_info(&state, None).await)
+}
+
+#[tauri::command]
+pub async fn mcii_all_nodes_storage_open(
+    state: State<'_, AppState>,
+    scope: Option<String>,
+) -> Result<Value, String> {
+    let (base_dir, _, _) = AllNodesManager::effective_base_dir(&state).await;
+    let target_dir = if scope.as_deref() == Some("base") {
+        base_dir
+    } else {
+        resolve_storage_active_dir(&state, &base_dir).await
+    };
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("无法创建目标文件夹: {e}"))?;
+    let path_str = target_dir.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut cmd = tokio::process::Command::new("explorer.exe");
+        cmd.arg(&target_dir).creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("无法打开资源管理器: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        tokio::process::Command::new(opener)
+            .arg(&target_dir)
+            .spawn()
+            .map_err(|e| format!("无法打开文件夹: {e}"))?;
+    }
+    Ok(json!({ "openedDir": path_str }))
+}
+
+#[tauri::command]
+pub async fn mcii_all_nodes_storage_pick(app: AppHandle) -> Result<Value, String> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("选择本地节点保存位置");
+    if let Some(win) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&win);
+    }
+    let picked = dialog.pick_folder().await;
+    Ok(json!({
+        "pickedDir": picked.map(|p| p.path().to_string_lossy().into_owned())
+    }))
+}
+
+#[tauri::command]
+pub async fn mcii_all_nodes_storage_set(
+    state: State<'_, AppState>,
+    #[allow(non_snake_case)] customDir: Option<String>,
+    migrate: Option<bool>,
+) -> Result<AllNodesStorageInfo, String> {
+    if state
+        .all_nodes
+        .migrating
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("正在迁移节点保存位置，请勿重复提交".to_string());
+    }
+    let _mig_flag_guard = MigrateFlagGuard(&state.all_nodes.migrating);
+
+    let _ = state.engine.cancel_test().await;
+    let _ = state.all_nodes.cancel_sync().await;
+    state.engine.wait_test_idle().await?;
+    state.all_nodes.wait_sync_idle().await?;
+
+    // Acquire exclusive migration lock so all prior readers exited and no new sync/test/write can enter
+    let _mig_write = tokio::time::timeout(
+        Duration::from_secs(12),
+        state.all_nodes.storage_migrate_lock.write(),
+    )
+    .await
+    .map_err(|_| "当前仍有缓存读写任务在运行，请稍后再切换保存位置".to_string())?;
+
+    // Hold flush lock during context bump, final dirty flush, validation, migration, and settings save
+    let _flush_guard = state.all_nodes.results_flush_lock.lock().await;
+    state.all_nodes.context_gen.fetch_add(1, Ordering::SeqCst);
+
+    let (old_base, default_base, _) = AllNodesManager::effective_base_dir(&state).await;
+    state
+        .all_nodes
+        .flush_dirty_into_base_holding_lock(&old_base)
+        .await?;
+
+    let engine_dir = state.engine.directory().to_path_buf();
+    let default_for_check = default_base.clone();
+    let raw = customDir.unwrap_or_default();
+    let validated = tokio::task::spawn_blocking(move || {
+        validate_custom_storage_dir(&raw, &engine_dir, &default_for_check)
+    })
+    .await
+    .map_err(|e| format!("校验保存位置失败: {e}"))??;
+
+    let (new_base, new_setting) = match validated {
+        Some(dir) => (dir.clone(), Some(dir.to_string_lossy().into_owned())),
+        None => (default_base.clone(), None),
+    };
+
+    let mut migrated_files = 0u64;
+    if migrate.unwrap_or(true) && !is_same_dir_path(&old_base, &new_base) {
+        let old_clone = old_base.clone();
+        let new_clone = new_base.clone();
+        migrated_files =
+            tokio::task::spawn_blocking(move || migrate_cache_files(&old_clone, &new_clone))
+                .await
+                .map_err(|e| format!("迁移节点缓存失败: {e}"))??;
+    }
+
+    update_settings(&state, move |current| {
+        let mut next = current.clone();
+        next.nodes_cache_dir = new_setting;
+        next
+    })
+    .await?;
+    state.all_nodes.clear_memory_context_holding_flush_lock().await;
+    drop(_flush_guard);
+
+    Ok(build_storage_info(&state, Some(migrated_files)).await)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSyncInfo {
+    pub enabled: bool,
+    pub origin: String,
+    pub sync_upstream_token: bool,
+    pub admin_username: String,
+    pub has_session: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MirrorSyncSaveInput {
+    pub enabled: bool,
+    pub origin: String,
+    pub sync_upstream_token: Option<bool>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub clear: bool,
+}
+
+fn build_mirror_sync_info(data_dir: &Path, cfg: Option<&MirrorSyncConfig>) -> MirrorSyncInfo {
+    let Some(c) = cfg else {
+        return MirrorSyncInfo {
+            enabled: false,
+            origin: String::new(),
+            sync_upstream_token: true,
+            admin_username: String::new(),
+            has_session: false,
+        };
+    };
+    let origin_str = c.origin.as_deref().unwrap_or("").trim().to_string();
+    let has_session = if !origin_str.is_empty() {
+        normalize_api_origin(&origin_str)
+            .ok()
+            .filter(|u| !is_default_origin(u))
+            .and_then(|u| restore_mirror_admin_session(data_dir, &u))
+            .is_some()
+    } else {
+        false
+    };
+    MirrorSyncInfo {
+        enabled: c.enabled && !origin_str.is_empty(),
+        origin: origin_str,
+        sync_upstream_token: c.sync_upstream_token,
+        admin_username: c.admin_username.clone().unwrap_or_default(),
+        has_session,
+    }
+}
+
+fn classify_mirror_trigger_status(
+    status: u16,
+    origin: &str,
+    is_explicit: bool,
+    body_error: Option<&str>,
+) -> Value {
+    match status {
+        200 | 202 => json!({
+            "triggered": true,
+            "alreadyRunning": false,
+            "origin": origin,
+            "message": "已同步触发自建服源站同步"
+        }),
+        409 => json!({
+            "triggered": true,
+            "alreadyRunning": true,
+            "origin": origin,
+            "message": "自建服源站同步已在运行中"
+        }),
+        401 | 403 => {
+            if is_explicit {
+                json!({
+                    "triggered": false,
+                    "authExpired": true,
+                    "origin": origin,
+                    "error": "自建服管理员会话已失效，请在设置中重新登录绑定"
+                })
+            } else {
+                json!({ "triggered": false, "reason": "not_admin" })
+            }
+        }
+        404 if !is_explicit => json!({ "triggered": false, "reason": "not_admin" }),
+        _ => {
+            let detail = body_error
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            json!({
+                "triggered": false,
+                "origin": origin,
+                "error": format!("联动触发自建服失败：{detail}")
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn mcii_mirror_sync_info(state: State<'_, AppState>) -> Result<MirrorSyncInfo, String> {
+    let cfg = state.settings.lock().await.mirror_sync.clone();
+    Ok(build_mirror_sync_info(&state.data_dir, cfg.as_ref()))
+}
+
+#[tauri::command]
+pub async fn mcii_mirror_sync_save(
+    state: State<'_, AppState>,
+    input: MirrorSyncSaveInput,
+) -> Result<MirrorSyncInfo, String> {
+    if input.clear {
+        let prev_origin = state
+            .settings
+            .lock()
+            .await
+            .mirror_sync
+            .as_ref()
+            .and_then(|c| c.origin.clone());
+        if let Some(raw) = prev_origin.or_else(|| {
+            let t = input.origin.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }) {
+            if let Ok(url) = normalize_api_origin(&raw) {
+                save_mirror_admin_session(&state.data_dir, &url, None).await?;
+            }
+        }
+        update_settings(&state, |current| {
+            let mut next = current.clone();
+            next.mirror_sync = None;
+            next
+        })
+        .await?;
+        return Ok(build_mirror_sync_info(&state.data_dir, None));
+    }
+
+    let raw_origin = input.origin.trim();
+    if raw_origin.is_empty() {
+        return Err("请填写自建服务器 HTTPS 地址".to_string());
+    }
+    let parsed_origin = normalize_api_origin(raw_origin)?;
+    if is_default_origin(&parsed_origin) {
+        return Err("联动目标不能为官方源站，请填写你的自建服务器 HTTPS 地址".to_string());
+    }
+    let origin_str = parsed_origin.origin().ascii_serialization();
+    let username = input
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let password = input
+        .password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut token = restore_mirror_admin_session(&state.data_dir, &parsed_origin);
+    if let (Some(user), Some(pass)) = (username.as_deref(), password.as_deref()) {
+        let login_url = parsed_origin
+            .join("/api/admin/login")
+            .map_err(|_| "自建服登录地址无效".to_string())?;
+        let resp = state
+            .client
+            .post(login_url)
+            .timeout(Duration::from_secs(12))
+            .json(&json!({ "username": user, "password": pass }))
+            .send()
+            .await
+            .map_err(|e| format!("无法连接自建服（{origin_str}）：{e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            let msg = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("管理员账号或密码不正确");
+            return Err(format!("自建服管理员登录失败：{msg}"));
+        }
+        let new_token = body
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "自建服未返回管理员会话凭证".to_string())?
+            .to_string();
+        save_mirror_admin_session(&state.data_dir, &parsed_origin, Some(&new_token)).await?;
+        token = Some(new_token);
+    }
+
+    if input.enabled {
+        let tok = token
+            .as_deref()
+            .ok_or_else(|| "请填写自建服管理员账号和密码以完成绑定".to_string())?;
+        let check_url = parsed_origin
+            .join("/api/admin/upstream-sync")
+            .map_err(|_| "自建服同步接口地址无效".to_string())?;
+        let resp = state
+            .client
+            .get(check_url)
+            .timeout(Duration::from_secs(12))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"))
+            .send()
+            .await
+            .map_err(|e| format!("校验自建服源站同步接口失败：{e}"))?;
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err("自建服管理员会话无权访问源站同步接口，请重新登录管理员账号".to_string());
+        }
+        if status == 404 {
+            return Err("自建服尚未启用 /api/admin/upstream-sync 源站同步模块".to_string());
+        }
+        if !(200..300).contains(&status) {
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let msg = body
+                .get("error")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(format!("校验自建服源站同步接口失败：{msg}"));
+        }
+    }
+
+    let sync_token_val = input.sync_upstream_token.unwrap_or(true);
+    let saved = update_settings(&state, move |current| {
+        let prev_user = current
+            .mirror_sync
+            .as_ref()
+            .and_then(|c| c.admin_username.clone());
+        let mut next = current.clone();
+        next.mirror_sync = Some(MirrorSyncConfig {
+            enabled: input.enabled,
+            origin: Some(origin_str.clone()),
+            sync_upstream_token: sync_token_val,
+            admin_username: username.clone().or(prev_user),
+        });
+        next
+    })
+    .await?;
+
+    Ok(build_mirror_sync_info(
+        &state.data_dir,
+        saved.mirror_sync.as_ref(),
+    ))
+}
+
+#[tauri::command]
+pub async fn mcii_mirror_sync_trigger(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Value, String> {
+    let force_val = force.unwrap_or(false);
+    let (current_origin, current_session) = {
+        let guard = state.session.lock().await;
+        (state.effective_origin(), guard.clone())
+    };
+    let cfg_opt = state.settings.lock().await.mirror_sync.clone();
+
+    let (target_origin, target_token, sync_token, is_explicit) =
+        if let Some(cfg) = cfg_opt.filter(|c| c.enabled && c.origin.as_deref().is_some_and(|s| !s.trim().is_empty())) {
+            let raw = cfg.origin.unwrap_or_default();
+            let Ok(url) = normalize_api_origin(&raw) else {
+                return Ok(json!({
+                    "triggered": false,
+                    "origin": raw,
+                    "error": "联动触发自建服失败：地址格式无效"
+                }));
+            };
+            if is_default_origin(&url) {
+                return Ok(json!({
+                    "triggered": false,
+                    "origin": url.origin().ascii_serialization(),
+                    "error": "联动触发自建服失败：目标不能为官方源站"
+                }));
+            }
+            let Some(tok) = restore_mirror_admin_session(&state.data_dir, &url) else {
+                return Ok(json!({
+                    "triggered": false,
+                    "authExpired": true,
+                    "origin": url.origin().ascii_serialization(),
+                    "error": "自建服管理员会话已失效，请在设置中重新登录绑定"
+                }));
+            };
+            (url, tok, cfg.sync_upstream_token, true)
+        } else if !is_default_origin(&current_origin) {
+            if let Some(tok) = current_session.clone() {
+                (current_origin.clone(), tok, false, false)
+            } else {
+                return Ok(json!({ "triggered": false, "reason": "disabled" }));
+            }
+        } else {
+            return Ok(json!({ "triggered": false, "reason": "disabled" }));
+        };
+
+    let origin_str = target_origin.origin().ascii_serialization();
+
+    // Best-effort refresh of official upstream token on self-hosted server
+    if is_explicit && sync_token && is_default_origin(&current_origin) {
+        if let Some(official_tok) = current_session.as_deref() {
+            if let Ok(put_url) = target_origin.join("/api/admin/upstream-sync") {
+                let _ = state
+                    .client
+                    .put(put_url)
+                    .timeout(Duration::from_secs(10))
+                    .header(reqwest::header::AUTHORIZATION, format!("Bearer {target_token}"))
+                    .json(&json!({ "upstreamToken": official_tok }))
+                    .send()
+                    .await;
+            }
+        }
+    }
+
+    let run_url = match target_origin.join("/api/admin/upstream-sync/run") {
+        Ok(u) => u,
+        Err(_) => {
+            return Ok(json!({
+                "triggered": false,
+                "origin": origin_str,
+                "error": "联动触发自建服失败：接口地址无效"
+            }))
+        }
+    };
+
+    let resp = match state
+        .client
+        .post(run_url)
+        .timeout(Duration::from_secs(15))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {target_token}"))
+        .json(&json!({ "force": force_val }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(json!({
+                "triggered": false,
+                "origin": origin_str,
+                "error": format!("联动触发自建服失败：{e}")
+            }))
+        }
+    };
+
+    let status = resp.status().as_u16();
+    if is_explicit && (status == 401 || status == 403) {
+        // Only clear standalone mirror-admin-*.enc if it still matches target_token (do not wipe newly saved session)
+        crate::api::clear_mirror_admin_session_if_matches(
+            &state.data_dir,
+            &target_origin,
+            &target_token,
+        )
+        .await;
+    }
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    let body_err = body.get("error").and_then(Value::as_str);
+    Ok(classify_mirror_trigger_status(
+        status,
+        &origin_str,
+        is_explicit,
+        body_err,
+    ))
 }
 
 #[cfg(test)]
@@ -3136,5 +3957,175 @@ mod tests {
         assert_eq!(infer_country_from_name("意大利罗马").as_deref(), Some("IT"));
         assert_eq!(infer_country_from_name("[UK]-03").as_deref(), Some("GB"));
         assert_eq!(infer_country_from_name("SS-HTTP-Relay"), None); // Does not misclassify SS/HTTP
+    }
+
+    #[test]
+    fn storage_validate_stats_and_migrate_cache_files() {
+        let root = std::env::temp_dir().join(format!("mcii-storage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let default_dir = root.join("default-cache");
+        let custom_dir = root.join("custom-cache");
+        let engine_dir = root.join("mihomo-bin");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+
+        // Reject drive root and engine dir
+        assert!(validate_custom_storage_dir(
+            &engine_dir.to_string_lossy(),
+            &engine_dir,
+            &default_dir
+        )
+        .is_err());
+        assert!(validate_custom_storage_dir("relative/dir", &engine_dir, &default_dir).is_err());
+        assert_eq!(
+            validate_custom_storage_dir("", &engine_dir, &default_dir).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_custom_storage_dir(&default_dir.to_string_lossy(), &engine_dir, &default_dir)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_custom_storage_dir(&custom_dir.to_string_lossy(), &engine_dir, &default_dir)
+                .unwrap(),
+            Some(custom_dir.clone())
+        );
+
+        // Seed cache files + unrelated file in default_dir
+        let origin_dir = default_dir.join("a1b2c3d4e5f6");
+        let sources_dir = origin_dir.join("user-1").join("sources");
+        std::fs::create_dir_all(&sources_dir).unwrap();
+        std::fs::write(origin_dir.join("catalog-user-1.json"), b"{}").unwrap();
+        std::fs::write(origin_dir.join("test-results-user-1.json"), b"{\"a\":1}").unwrap();
+        std::fs::write(sources_dir.join("src-1.json"), b"{\"nodes\":[]}").unwrap();
+        std::fs::write(default_dir.join("unrelated.txt"), b"leave-me").unwrap();
+
+        let (count, bytes) = compute_dir_stats(&default_dir, STORAGE_WALK_MAX_DEPTH);
+        assert_eq!(count, 4);
+        assert_eq!(bytes, 2 + 7 + 12 + 8);
+
+        let migrated = migrate_cache_files(&default_dir, &custom_dir).unwrap();
+        assert_eq!(migrated, 3);
+        assert!(custom_dir.join("a1b2c3d4e5f6").join("catalog-user-1.json").exists());
+        assert!(custom_dir
+            .join("a1b2c3d4e5f6")
+            .join("test-results-user-1.json")
+            .exists());
+        assert!(custom_dir
+            .join("a1b2c3d4e5f6")
+            .join("user-1")
+            .join("sources")
+            .join("src-1.json")
+            .exists());
+        assert!(!custom_dir.join("unrelated.txt").exists());
+        // Original files remain untouched
+        assert!(default_dir.join("unrelated.txt").exists());
+        // Second run is idempotent (0 newly migrated)
+        assert_eq!(migrate_cache_files(&default_dir, &custom_dir).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_mirror_trigger_status_matches_contract() {
+        let ok = classify_mirror_trigger_status(202, "https://hub.example.com", true, None);
+        assert_eq!(ok["triggered"], true);
+        assert_eq!(ok["alreadyRunning"], false);
+
+        let running = classify_mirror_trigger_status(409, "https://hub.example.com", true, None);
+        assert_eq!(running["triggered"], true);
+        assert_eq!(running["alreadyRunning"], true);
+
+        let expired = classify_mirror_trigger_status(401, "https://hub.example.com", true, None);
+        assert_eq!(expired["triggered"], false);
+        assert_eq!(expired["authExpired"], true);
+
+        let non_admin = classify_mirror_trigger_status(403, "https://hub.example.com", false, None);
+        assert_eq!(non_admin["triggered"], false);
+        assert_eq!(non_admin["reason"], "not_admin");
+
+        let no_route = classify_mirror_trigger_status(404, "https://hub.example.com", false, None);
+        assert_eq!(no_route["reason"], "not_admin");
+
+        let err = classify_mirror_trigger_status(500, "https://hub.example.com", true, Some("boom"));
+        assert_eq!(err["triggered"], false);
+        assert!(err["error"].as_str().unwrap().contains("boom"));
+    }
+
+    #[test]
+    fn validate_storage_dir_rejects_parent_dir_traversal_and_drive_root() {
+        let root = std::env::temp_dir().join(format!("mcii-val-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let default_dir = root.join("default");
+        let engine_dir = root.join("engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+
+        #[cfg(windows)]
+        {
+            assert!(validate_custom_storage_dir(r"C:\foo\..", &engine_dir, &default_dir).is_err());
+            assert!(validate_custom_storage_dir(r"C:\", &engine_dir, &default_dir).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(validate_custom_storage_dir("/tmp/..", &engine_dir, &default_dir).is_err());
+            assert!(validate_custom_storage_dir("/", &engine_dir, &default_dir).is_err());
+        }
+        let nested_in_engine = engine_dir.join("sub");
+        assert!(validate_custom_storage_dir(
+            &nested_in_engine.to_string_lossy(),
+            &engine_dir,
+            &default_dir
+        )
+        .is_err());
+        assert!(!nested_in_engine.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_cache_files_errors_on_unreadable_source_path() {
+        let root = std::env::temp_dir().join(format!("mcii-mig-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old_base = root.join("old-is-file");
+        let new_base = root.join("new");
+        std::fs::create_dir_all(&root).unwrap();
+        // Occupying old_base with a regular file forces read_dir to fail
+        std::fs::write(&old_base, b"not-a-dir").unwrap();
+        assert!(migrate_cache_files(&old_base, &new_base).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_verbatim_preserves_windows_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\nas\share\mcii-cache")),
+            PathBuf::from(r"\\nas\share\mcii-cache")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\D:\MCII-Cache")),
+            PathBuf::from(r"D:\MCII-Cache")
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_mirror_session_clear_keeps_newly_rebound_token() {
+        let root = std::env::temp_dir().join(format!("mcii-mir-cond-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let origin = Url::parse("https://hub.example.com").unwrap();
+
+        save_mirror_admin_session(&root, &origin, Some("new_fresh_token"))
+            .await
+            .unwrap();
+        // Stale 401 from old_token must NOT wipe new_fresh_token
+        crate::api::clear_mirror_admin_session_if_matches(&root, &origin, "old_expired_token").await;
+        assert_eq!(
+            restore_mirror_admin_session(&root, &origin).as_deref(),
+            Some("new_fresh_token")
+        );
+        // Matching token clears cleanly
+        crate::api::clear_mirror_admin_session_if_matches(&root, &origin, "new_fresh_token").await;
+        assert_eq!(restore_mirror_admin_session(&root, &origin), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

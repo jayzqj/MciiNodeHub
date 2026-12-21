@@ -71,7 +71,27 @@
       defaultOrigin: DEFAULT_API_ORIGIN,
       isCustom: false,
       envLocked: false
-    }
+    },
+    storageInfo: {
+      baseDir: '',
+      defaultBaseDir: '',
+      activeDir: '',
+      isCustom: false,
+      fileCount: 0,
+      totalBytes: 0
+    },
+    storageBusy: false,
+    storageInputDirty: false,
+    mirrorSync: {
+      enabled: false,
+      origin: '',
+      syncUpstreamToken: true,
+      adminUsername: '',
+      hasSession: false
+    },
+    mirrorBusy: false,
+    mirrorInputDirty: false,
+    pendingSettingsFocus: null
   };
 
   /* ---------------- Pure DOM Builders (Zero innerHTML, Zero Native Select/Checkbox) ---------------- */
@@ -224,9 +244,21 @@
       headLeft.append(titleRow, subP);
 
       const headActions = element('div', null, 'page-head-actions an-head-actions');
+      const mirrorBtn = document.createElement('button');
+      mirrorBtn.type = 'button';
+      mirrorBtn.id = 'an-mirror-sync-btn';
+      mirrorBtn.className = 'quiet compact-btn an-mirror-btn';
+      mirrorBtn.dataset.tip = '配置后，点击「增量同步 / 全量重拉」将自动联动触发自建服务器源站同步';
+      const mDot = element('span', null, 'an-mirror-dot');
+      mDot.setAttribute('aria-hidden', 'true');
+      const mLbl = element('span', '自建服联动：未开启');
+      mLbl.id = 'an-mirror-sync-label';
+      mirrorBtn.append(mDot, mLbl);
       headActions.append(
+        mirrorBtn,
         makeBtn({ id: 'an-sync-btn', cls: 'primary compact-btn', icon: 'refresh', text: '增量同步' }),
         makeBtn({ id: 'an-sync-force-btn', cls: 'quiet compact-btn', icon: 'rotateCcw', text: '全量重拉', tip: '忽略目录版本缓存，重新全量拉取全站节点' }),
+        makeBtn({ id: 'an-open-storage-btn', cls: 'quiet compact-btn', icon: 'externalLink', text: '打开保存目录', tip: '在资源管理器中打开本地节点保存位置' }),
         makeBtn({ id: 'an-sync-cancel-btn', cls: 'danger-btn compact-btn', icon: 'stop', text: '停止同步', hidden: true })
       );
       head.append(headLeft, headActions);
@@ -565,8 +597,164 @@
       rmFailed.insertAdjacentElement('beforebegin', dedupBtn);
     }
 
-    // 4. Settings General Pane API Origin Card (Desktop only)
+    // 4. Settings General Pane: Local Node Storage Card + API Origin Card (Desktop only)
     const generalPane = document.querySelector('[data-settings-pane="general"]');
+    if (generalPane && !$('settings-nodes-storage-block')) {
+      const storageCard = element('div', null, 'settings-section-card');
+      storageCard.id = 'settings-nodes-storage-block';
+      storageCard.hidden = Boolean(api.isWeb);
+
+      const sHead = element('div', null, 'settings-card-head-inline');
+      const sCopy = document.createElement('div');
+      const sDesc = element('p', '缓存全站节点源文件与本机实测出口 IP 记录。', 'muted');
+      sDesc.id = 'settings-storage-desc';
+      sCopy.append(element('h3', '本地节点保存位置'), sDesc);
+      const sPill = element('span', '默认位置', 'status-pill is-ok');
+      sPill.id = 'settings-storage-pill';
+      sHead.append(sCopy, sPill);
+
+      const curRow = element('div', null, 'an-storage-current-row');
+      const pathBox = element('div', null, 'an-storage-path-box');
+      const pathCode = element('code', '正在读取目录…', 'an-storage-path-code');
+      pathCode.id = 'settings-storage-current-path';
+      pathBox.append(pathCode);
+      const quickBtns = element('div', null, 'an-storage-quick-btns');
+      quickBtns.append(
+        makeBtn({ id: 'settings-storage-open-btn', cls: 'quiet compact-btn', icon: 'externalLink', text: '打开文件夹', tip: '在 Windows 资源管理器中打开当前节点缓存目录' }),
+        makeBtn({ id: 'settings-storage-copy-btn', cls: 'quiet compact-btn', icon: 'copy', text: '复制路径', tip: '复制当前节点保存根目录路径' })
+      );
+      curRow.append(pathBox, quickBtns);
+
+      const editRow = element('div', null, 'an-storage-edit-row');
+      const sInput = document.createElement('input');
+      sInput.type = 'text';
+      sInput.id = 'settings-storage-input';
+      sInput.maxLength = 320;
+      sInput.placeholder = '选择或输入自定义保存文件夹绝对路径…';
+      sInput.autocomplete = 'off';
+      sInput.spellcheck = false;
+      sInput.setAttribute('aria-label', '自定义本地节点保存目录');
+      const editBtns = element('div', null, 'an-storage-edit-btns');
+      editBtns.append(
+        makeBtn({ id: 'settings-storage-pick-btn', cls: 'quiet compact-btn', text: '浏览…', tip: '打开系统文件夹选择器' }),
+        makeBtn({ id: 'settings-storage-apply-btn', cls: 'primary compact-btn', text: '保存并迁移', tip: '切换到指定目录并自动复制迁移现有缓存文件' }),
+        makeBtn({ id: 'settings-storage-reset-btn', cls: 'quiet compact-btn', text: '恢复默认', tip: '恢复默认应用数据目录并迁移缓存', hidden: true })
+      );
+      editRow.append(sInput, editBtns);
+
+      storageCard.append(sHead, curRow, editRow);
+      const cacheBlock = $('settings-cache-block');
+      if (cacheBlock && cacheBlock.parentNode === generalPane) {
+        cacheBlock.insertAdjacentElement('afterend', storageCard);
+      } else {
+        generalPane.append(storageCard);
+      }
+    }
+    if (generalPane && !$('settings-mirror-sync-block')) {
+      const mirrorCard = element('div', null, 'settings-section-card');
+      mirrorCard.id = 'settings-mirror-sync-block';
+      mirrorCard.hidden = Boolean(api.isWeb);
+
+      const mHead = element('div', null, 'settings-card-head-inline');
+      const mCopy = document.createElement('div');
+      mCopy.append(
+        element('h3', '联动同步到自建服务器'),
+        element('p', '在「全部节点」点击增量同步或全量重拉时，自动向你的自建服务器发送同步指令（后台异步拉取并推送企微通知）。', 'muted')
+      );
+      const mPill = element('span', '未开启', 'status-pill');
+      mPill.id = 'settings-mirror-pill';
+      mHead.append(mCopy, mPill);
+
+      const makeCompactSwitchRow = ({ id, title, desc, checked, ariaLabel }) => {
+        const row = element('div', null, 'an-mirror-switch-row');
+        const copy = element('div', null, 'an-mirror-switch-copy');
+        copy.append(element('strong', title), element('small', desc));
+        const sw = document.createElement('button');
+        sw.type = 'button';
+        sw.id = id;
+        sw.className = 'switch-card compact-switch';
+        sw.setAttribute('role', 'switch');
+        sw.setAttribute('aria-checked', String(Boolean(checked)));
+        sw.setAttribute('aria-label', ariaLabel);
+        const stateLbl = element('span', checked ? '已开启' : '未开启', 'switch-state-label');
+        const track = element('span', null, 'switch-track');
+        track.setAttribute('aria-hidden', 'true');
+        track.append(element('span', null, 'switch-thumb'));
+        sw.append(stateLbl, track);
+        row.append(copy, sw);
+        return row;
+      };
+
+      const switchesWrap = element('div', null, 'an-mirror-switches');
+      switchesWrap.append(
+        makeCompactSwitchRow({
+          id: 'settings-mirror-enabled',
+          title: '联动触发自建服同步',
+          desc: '点击「增量同步 / 全量重拉」时并发触发自建服源站同步',
+          checked: false,
+          ariaLabel: '联动触发自建服同步'
+        }),
+        makeCompactSwitchRow({
+          id: 'settings-mirror-sync-token',
+          title: '同时将本机官方源站 Token 刷新至自建服',
+          desc: '自动同步当前官方源站有效登录凭证，防止自建服定时任务过期',
+          checked: true,
+          ariaLabel: '同时将本机官方源站 Token 刷新至自建服'
+        })
+      );
+
+      const originLbl = element('label', '自建服地址（HTTPS）');
+      const originInput = document.createElement('input');
+      originInput.type = 'url';
+      originInput.id = 'settings-mirror-origin';
+      originInput.maxLength = 200;
+      originInput.placeholder = 'https://hub.example.com';
+      originInput.autocomplete = 'off';
+      originInput.spellcheck = false;
+      originLbl.append(originInput);
+
+      const credGrid = element('div', null, 'an-mirror-form-grid');
+      const userLbl = element('label', '自建服管理员账号 / 邮箱');
+      const userInput = document.createElement('input');
+      userInput.type = 'text';
+      userInput.id = 'settings-mirror-username';
+      userInput.maxLength = 128;
+      userInput.placeholder = '管理员账号或邮箱';
+      userInput.autocomplete = 'off';
+      userInput.spellcheck = false;
+      userLbl.append(userInput);
+
+      const pwdLbl = element('label', '管理员密码');
+      const pwdInput = document.createElement('input');
+      pwdInput.type = 'password';
+      pwdInput.id = 'settings-mirror-password';
+      pwdInput.maxLength = 256;
+      pwdInput.placeholder = '填写密码登录并 DPAPI 加密保存会话';
+      pwdInput.autocomplete = 'new-password';
+      pwdLbl.append(pwdInput);
+      credGrid.append(userLbl, pwdLbl);
+
+      const sessRow = element('div', null, 'an-mirror-session-row');
+      const sessPill = element('span', '已加密保存管理员会话（留空则沿用现有会话）', 'status-pill is-ok');
+      sessPill.id = 'settings-mirror-session-pill';
+      sessPill.hidden = true;
+      sessRow.append(sessPill);
+
+      const actionsRow = element('div', null, 'an-mirror-actions');
+      actionsRow.append(
+        makeBtn({ id: 'settings-mirror-save-btn', cls: 'primary compact-btn', icon: 'check', text: '连接并保存联动' }),
+        makeBtn({ id: 'settings-mirror-test-btn', cls: 'quiet compact-btn', icon: 'refresh', text: '立即触发一次自建服同步' }),
+        makeBtn({ id: 'settings-mirror-clear-btn', cls: 'danger-btn compact-btn an-mirror-clear-btn', text: '解除联动', hidden: true })
+      );
+
+      mirrorCard.append(mHead, switchesWrap, originLbl, credGrid, sessRow, actionsRow);
+      const storageBlock = $('settings-nodes-storage-block');
+      if (storageBlock && storageBlock.parentNode === generalPane) {
+        storageBlock.insertAdjacentElement('afterend', mirrorCard);
+      } else {
+        generalPane.append(mirrorCard);
+      }
+    }
     if (generalPane && !$('settings-api-origin-block')) {
       const card = element('div', null, 'settings-section-card');
       card.id = 'settings-api-origin-block';
@@ -1145,6 +1333,66 @@
         ? { exitCountry: local.exitCountry, method: 'desktop-egress' }
         : (item.catalogCountry ? { country: item.catalogCountry, verified: true } : null);
 
+      const endpointsNode = element('div', null, 'an-node-endpoints');
+      // Row 1: Permanent Exit IP Display
+      const exitRow = element('div', null, 'an-ep-row is-exit');
+      exitRow.append(element('span', '出口 IP', 'an-ep-label'));
+      const exitValWrap = element('div', null, 'an-ep-val-wrap');
+      if (testing) {
+        exitValWrap.append(element('span', '探测中…', 'an-ep-status is-testing'));
+      } else if (local?.outcome === 'pass' && local?.exitIp) {
+        const ipBtn = document.createElement('button');
+        ipBtn.type = 'button';
+        ipBtn.className = 'an-ep-ip-btn';
+        ipBtn.textContent = local.exitIp;
+        ipBtn.dataset.tip = `实测真实出口 IP：${local.exitIp}（点击复制）`;
+        ipBtn.onclick = ev => {
+          ev.stopPropagation();
+          void api.copy(local.exitIp).then(() => message(`已复制出口 IP：${local.exitIp}`)).catch(() => {});
+        };
+        exitValWrap.append(ipBtn);
+        if (Number(item.sameExitIpCount) > 1) {
+          const sameIpChip = element('span', `同IP最优 1/${item.sameExitIpCount}`, 'an-sameip-pill');
+          sameIpChip.dataset.tip = `本机实测共 ${item.sameExitIpCount} 个可用节点共用此出口 IP，已保留延迟最低最优节点`;
+          exitValWrap.append(sameIpChip);
+        }
+      } else if (local?.outcome === 'pass' && !local?.exitIp) {
+        const retestBtn = document.createElement('button');
+        retestBtn.type = 'button';
+        retestBtn.className = 'an-ep-action-btn is-retest';
+        retestBtn.textContent = '待重测获取 ↻';
+        retestBtn.disabled = ext.syncing;
+        retestBtn.dataset.tip = '历史缓存未含出口 IP，点击立即重测以补齐真实出口 IP';
+        retestBtn.onclick = ev => {
+          ev.stopPropagation();
+          void runAllNodesTest({ scope: 'selected', rowKeys: [item.rowKey], nodeIds: [item.nodeId] });
+        };
+        exitValWrap.append(retestBtn);
+      } else if (local && local.outcome !== 'pass') {
+        exitValWrap.append(element('span', '测速不可用', 'an-ep-status is-fail'));
+      } else {
+        const probeBtn = document.createElement('button');
+        probeBtn.type = 'button';
+        probeBtn.className = 'an-ep-action-btn is-untested';
+        probeBtn.textContent = '未测速 · 点击测取';
+        probeBtn.disabled = ext.syncing;
+        probeBtn.dataset.tip = '点击立即使用本机 Mihomo 测速并提取真实出口 IP';
+        probeBtn.onclick = ev => {
+          ev.stopPropagation();
+          void runAllNodesTest({ scope: 'selected', rowKeys: [item.rowKey], nodeIds: [item.nodeId] });
+        };
+        exitValWrap.append(probeBtn);
+      }
+      exitRow.append(exitValWrap);
+
+      // Row 2: Entry Server:Port Contrast
+      const entryRow = element('div', null, 'an-ep-row is-entry');
+      const entryAddr = item.server ? `${item.server}${item.port ? ':' + item.port : ''}` : '—';
+      const entryVal = element('span', entryAddr, 'an-ep-entry');
+      if (item.server) entryVal.dataset.tip = `入口地址：${entryAddr}`;
+      entryRow.append(element('span', '入口', 'an-ep-label'), entryVal);
+      endpointsNode.append(exitRow, entryRow);
+
       const metaPills = [];
       const srcChip = document.createElement('button');
       srcChip.type = 'button';
@@ -1166,23 +1414,6 @@
         const dupChip = element('span', `同参 ${item.duplicateSourceCount} 源`, 'an-dup-pill');
         dupChip.dataset.tip = `共有 ${item.duplicateSourceCount} 个来源包含相同连接参数，已按评分择优保留当前代表项`;
         metaPills.push(dupChip);
-      }
-      if (local?.exitIp) {
-        const ipBtn = document.createElement('button');
-        ipBtn.type = 'button';
-        ipBtn.className = 'an-exitip-pill';
-        ipBtn.textContent = `出口 ${local.exitIp}`;
-        ipBtn.dataset.tip = `实测真实出口 IP：${local.exitIp}（点击复制）`;
-        ipBtn.onclick = ev => {
-          ev.stopPropagation();
-          void api.copy(local.exitIp).then(() => message(`已复制出口 IP：${local.exitIp}`)).catch(() => {});
-        };
-        metaPills.push(ipBtn);
-      }
-      if (Number(item.sameExitIpCount) > 1) {
-        const sameIpChip = element('span', `同IP最优 1/${item.sameExitIpCount}`, 'an-sameip-pill');
-        sameIpChip.dataset.tip = `本机实测共 ${item.sameExitIpCount} 个可用节点共用此出口 IP，已保留延迟最低最优节点`;
-        metaPills.push(sameIpChip);
       }
 
       const testBtn = document.createElement('button');
@@ -1267,6 +1498,7 @@
           if (item.isFull) chk.disabled = true;
           return chk;
         },
+        metricsNode: endpointsNode,
         metaPills,
         qualityNode: renderQualityBadges(local?.ipQuality || item.catalogQuality || null),
         latencyNode: ui.renderLatencyPill(local, { testing, placeholder: '本机未测' }),
@@ -1411,6 +1643,31 @@
     if (fill) { fill.classList.add('is-indeterminate'); fill.style.width = ''; }
     if (text) text.textContent = force ? '正在全量扫描目录…' : '正在增量对比全站目录…';
 
+    // Concurrently trigger linked self-hosted server upstream sync without blocking local sync progress
+    if (!api.isWeb && typeof api.mirrorSyncTrigger === 'function') {
+      void api.mirrorSyncTrigger({ force: Boolean(force) })
+        .catch(err => ({ triggered: false, error: errorMessage(err, '联动触发自建服失败') }))
+        .then(mRes => {
+          if (gen !== ext.contextGen || !state.user || !mRes) return;
+          if (mRes.triggered) {
+            if (mRes.alreadyRunning) {
+              message('自建服源站同步已在运行中');
+            } else {
+              message(force ? '已同步触发自建服全量对账同步' : '已同步触发自建服增量同步');
+            }
+          } else if (mRes.error) {
+            if (mRes.authExpired) {
+              ext.mirrorSync.hasSession = false;
+              renderMirrorSyncUi(false);
+            }
+            message(mRes.error, true, {
+              label: '去配置',
+              onClick: () => openMirrorSettingsCard()
+            });
+          }
+        });
+    }
+
     try {
       const res = await api.allNodesSync(Boolean(force));
       if (gen !== ext.contextGen || !state.user) return;
@@ -1418,6 +1675,7 @@
       if (prog) prog.hidden = true;
       await loadAllNodesQuery();
       if (gen !== ext.contextGen || !state.user) return;
+      void refreshStorageLocationUi(false);
       if (res?.cancelled) {
         message('已停止全站同步');
       } else {
@@ -1662,6 +1920,37 @@
       dedupBtn.hidden = api.isWeb || dup <= 0;
       if (dup > 0) dedupBtn.textContent = `按出口 IP 去重 (-${dup})`;
     }
+    if (!api.isWeb) {
+      for (const card of document.querySelectorAll('#nodes .node-card[data-node-id], #compose-sources .node-card[data-node-id]')) {
+        const nodeId = card.dataset.nodeId;
+        const r = nodeId ? state.results.get(nodeId) : null;
+        const ip = r?.outcome === 'pass' ? String(r.exitIp || '').trim() : '';
+        let chip = card.querySelector('.an-compose-exitip-chip');
+        if (!ip) {
+          if (chip) chip.remove();
+          continue;
+        }
+        let metaRow = card.querySelector('.node-meta-row');
+        if (!metaRow) {
+          metaRow = element('div', null, 'node-meta-row');
+          const top = card.querySelector('.node-card-top');
+          if (top) top.insertAdjacentElement('afterend', metaRow);
+          else card.append(metaRow);
+        }
+        if (!chip) {
+          chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'an-compose-exitip-chip';
+          metaRow.append(chip);
+        }
+        chip.textContent = `出口 ${ip}`;
+        chip.dataset.tip = `实测真实出口 IP：${ip}（点击复制）`;
+        chip.onclick = ev => {
+          ev.stopPropagation();
+          void api.copy(ip).then(() => message(`已复制出口 IP：${ip}`)).catch(() => {});
+        };
+      }
+    }
   }
 
   if ($('dedup-compose-exitip')) {
@@ -1804,6 +2093,416 @@
       ext.packingPrivate = false;
       if ($('composition-progress')) $('composition-progress').hidden = true;
     }
+  }
+
+  /* ---------------- Local Node Storage Location Management ---------------- */
+
+  function formatStorageBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function renderStorageLocationUi(hydrateInput = false, { forceHydrate = false } = {}) {
+    const info = ext.storageInfo;
+    const busy = Boolean(ext.storageBusy);
+    const pill = $('settings-storage-pill');
+    const desc = $('settings-storage-desc');
+    const pathEl = $('settings-storage-current-path');
+    const input = $('settings-storage-input');
+    const openBtn = $('settings-storage-open-btn');
+    const copyBtn = $('settings-storage-copy-btn');
+    const pickBtn = $('settings-storage-pick-btn');
+    const applyBtn = $('settings-storage-apply-btn');
+    const resetBtn = $('settings-storage-reset-btn');
+
+    if (pill) {
+      pill.textContent = info.isCustom ? '自定义位置' : '默认位置';
+      pill.className = `status-pill ${info.isCustom ? 'is-warn' : 'is-ok'}`;
+    }
+    if (desc) {
+      const cnt = Number(info.fileCount || 0);
+      if (cnt > 0) {
+        desc.textContent = `${info.isCustom ? '自定义目录' : '默认目录'} · 已缓存 ${cnt.toLocaleString('zh-CN')} 个文件（约 ${formatStorageBytes(info.totalBytes)}）`;
+      } else {
+        desc.textContent = '缓存全站节点源文件与本机实测出口 IP 记录。';
+      }
+    }
+    const displayDir = info.activeDir || info.baseDir || '尚未初始化';
+    if (pathEl) {
+      pathEl.textContent = displayDir;
+      pathEl.dataset.tip = info.activeDir && info.baseDir && info.activeDir !== info.baseDir
+        ? `当前账号缓存：${info.activeDir}\n根目录：${info.baseDir}`
+        : displayDir;
+    }
+    if (input) {
+      input.disabled = busy;
+      if (hydrateInput && (forceHydrate || (!ext.storageInputDirty && !input.matches(':focus')))) {
+        input.value = info.isCustom ? info.baseDir : '';
+      }
+    }
+    if (openBtn) openBtn.disabled = busy;
+    if (copyBtn) copyBtn.disabled = busy || !info.baseDir;
+    if (pickBtn) pickBtn.disabled = busy;
+    if (applyBtn) {
+      applyBtn.disabled = busy;
+      const lbl = applyBtn.querySelector('span');
+      if (lbl) lbl.textContent = busy ? '迁移中…' : '保存并迁移';
+      else applyBtn.textContent = busy ? '迁移中…' : '保存并迁移';
+    }
+    if (resetBtn) {
+      resetBtn.hidden = !info.isCustom;
+      resetBtn.disabled = busy;
+    }
+  }
+
+  async function refreshStorageLocationUi(hydrateInput = false) {
+    if (api.isWeb || typeof api.allNodesStorageInfo !== 'function') return;
+    const gen = ext.contextGen;
+    try {
+      const info = await api.allNodesStorageInfo();
+      if (!info || gen !== ext.contextGen) return;
+      ext.storageInfo = {
+        baseDir: String(info.baseDir || ''),
+        defaultBaseDir: String(info.defaultBaseDir || ''),
+        activeDir: String(info.activeDir || info.baseDir || ''),
+        isCustom: Boolean(info.isCustom),
+        fileCount: Number(info.fileCount || 0),
+        totalBytes: Number(info.totalBytes || 0)
+      };
+      renderStorageLocationUi(hydrateInput);
+    } catch {}
+  }
+
+  async function openStorageFolder(scope = 'active') {
+    if (api.isWeb || typeof api.allNodesStorageOpen !== 'function') return;
+    try {
+      await api.allNodesStorageOpen(scope);
+      message('已在资源管理器中打开节点保存位置');
+    } catch (error) {
+      message(errorMessage(error, '打开保存目录失败'), true);
+    }
+  }
+
+  async function applyStorageLocation(customDir) {
+    if (api.isWeb || typeof api.allNodesStorageSet !== 'function' || ext.storageBusy) return;
+    const trimmed = String(customDir || '').trim();
+    ext.storageBusy = true;
+    renderStorageLocationUi(false);
+    let saved = false;
+    try {
+      const res = await api.allNodesStorageSet({ customDir: trimmed || null, migrate: true });
+      if (res) {
+        ext.storageInfo = {
+          baseDir: String(res.baseDir || ''),
+          defaultBaseDir: String(res.defaultBaseDir || ''),
+          activeDir: String(res.activeDir || res.baseDir || ''),
+          isCustom: Boolean(res.isCustom),
+          fileCount: Number(res.fileCount || 0),
+          totalBytes: Number(res.totalBytes || 0)
+        };
+      }
+      ext.storageInputDirty = false;
+      saved = true;
+      const migrated = Number(res?.migratedFiles || 0);
+      const actionText = trimmed ? '已切换节点保存位置' : '已恢复默认节点保存位置';
+      message(migrated > 0 ? `${actionText}（自动迁移 ${migrated} 个缓存文件）` : actionText);
+      if (state.tab === 'all-nodes') void loadAllNodesQuery({ silent: true });
+    } catch (error) {
+      message(errorMessage(error, '更新节点保存位置失败'), true);
+    } finally {
+      ext.storageBusy = false;
+      renderStorageLocationUi(saved, { forceHydrate: saved });
+    }
+  }
+
+  if ($('settings-storage-input')) {
+    $('settings-storage-input').oninput = () => {
+      ext.storageInputDirty = true;
+    };
+  }
+  if ($('an-open-storage-btn')) $('an-open-storage-btn').onclick = () => void openStorageFolder('active');
+  if ($('settings-storage-open-btn')) $('settings-storage-open-btn').onclick = () => void openStorageFolder('active');
+  if ($('settings-storage-copy-btn')) {
+    $('settings-storage-copy-btn').onclick = () => {
+      const target = ext.storageInfo.baseDir || ext.storageInfo.activeDir;
+      if (!target) return;
+      void api.copy(target).then(() => message('已复制节点保存路径')).catch(() => {});
+    };
+  }
+  if ($('settings-storage-pick-btn')) {
+    $('settings-storage-pick-btn').onclick = async () => {
+      if (typeof api.allNodesStoragePick !== 'function') return;
+      try {
+        const res = await api.allNodesStoragePick();
+        if (res?.pickedDir && $('settings-storage-input')) {
+          $('settings-storage-input').value = res.pickedDir;
+          ext.storageInputDirty = true;
+        }
+      } catch (error) {
+        message(errorMessage(error, '打开文件夹选择器失败'), true);
+      }
+    };
+  }
+  if ($('settings-storage-apply-btn')) {
+    $('settings-storage-apply-btn').onclick = () => {
+      const val = ($('settings-storage-input')?.value || '').trim();
+      if (!val) {
+        message('请先浏览选择或输入自定义保存文件夹的绝对路径', true);
+        $('settings-storage-input')?.focus();
+        return;
+      }
+      void applyStorageLocation(val);
+    };
+  }
+  if ($('settings-storage-reset-btn')) {
+    $('settings-storage-reset-btn').onclick = () => void applyStorageLocation('');
+  }
+
+  /* ---------------- Self-Hosted Server Mirror Sync Linkage ---------------- */
+
+  function setCompactSwitchChecked(btn, checked) {
+    if (!btn) return;
+    const val = Boolean(checked);
+    btn.setAttribute('aria-checked', String(val));
+    const lbl = btn.querySelector('.switch-state-label');
+    if (lbl) lbl.textContent = val ? '已开启' : '未开启';
+  }
+  function getCompactSwitchChecked(btn) {
+    return btn?.getAttribute('aria-checked') === 'true';
+  }
+
+  function renderMirrorSyncUi(hydrateInputs = false) {
+    const ms = ext.mirrorSync;
+    const busy = Boolean(ext.mirrorBusy);
+
+    // Header pill button in #all-nodes
+    const hdrBtn = $('an-mirror-sync-btn');
+    const hdrLbl = $('an-mirror-sync-label');
+    if (hdrBtn && hdrLbl) {
+      hdrBtn.classList.remove('is-linked', 'is-warn');
+      if (ms.enabled && ms.hasSession && ms.origin) {
+        hdrBtn.classList.add('is-linked');
+        hdrLbl.textContent = '自建服联动：已开启';
+        hdrBtn.dataset.tip = `已联动自建服：${ms.origin}（点击增量同步/全量重拉时自动触发服务端同步）`;
+      } else if (ms.enabled && !ms.hasSession) {
+        hdrBtn.classList.add('is-warn');
+        hdrLbl.textContent = '自建服联动：需重新绑定';
+        hdrBtn.dataset.tip = '自建服管理员会话已失效或缺失，点击前往设置重新登录绑定';
+      } else {
+        hdrLbl.textContent = '自建服联动：未开启';
+        hdrBtn.dataset.tip = '配置后，点击「增量同步 / 全量重拉」将自动联动触发自建服务器源站同步';
+      }
+    }
+
+    // Settings card
+    const pill = $('settings-mirror-pill');
+    if (pill) {
+      if (ms.enabled && ms.hasSession && ms.origin) {
+        pill.textContent = '已连接';
+        pill.className = 'status-pill is-ok';
+      } else if (ms.enabled && !ms.hasSession) {
+        pill.textContent = '会话待验证';
+        pill.className = 'status-pill is-warn';
+      } else {
+        pill.textContent = '未开启';
+        pill.className = 'status-pill';
+      }
+    }
+    if (hydrateInputs) {
+      setCompactSwitchChecked($('settings-mirror-enabled'), ms.enabled);
+      setCompactSwitchChecked($('settings-mirror-sync-token'), ms.syncUpstreamToken !== false);
+      if ($('settings-mirror-origin')) $('settings-mirror-origin').value = ms.origin || '';
+      if ($('settings-mirror-username')) $('settings-mirror-username').value = ms.adminUsername || '';
+      if ($('settings-mirror-password')) $('settings-mirror-password').value = '';
+    }
+    const pwdInput = $('settings-mirror-password');
+    if (pwdInput) {
+      pwdInput.placeholder = ms.hasSession
+        ? '留空沿用已保存管理员会话（填写新密码则重新登录）'
+        : '填写密码登录并 DPAPI 加密保存会话';
+    }
+    const sessPill = $('settings-mirror-session-pill');
+    if (sessPill) sessPill.hidden = !ms.hasSession;
+
+    const saveBtn = $('settings-mirror-save-btn');
+    const testBtn = $('settings-mirror-test-btn');
+    const clearBtn = $('settings-mirror-clear-btn');
+    if (saveBtn) {
+      saveBtn.disabled = busy;
+      const lbl = saveBtn.querySelector('span:last-child');
+      if (lbl) lbl.textContent = busy ? '连接验证中…' : '连接并保存联动';
+    }
+    if (testBtn) testBtn.disabled = busy || !ms.enabled || !ms.origin;
+    if (clearBtn) {
+      clearBtn.hidden = !(ms.enabled || ms.origin || ms.hasSession);
+      clearBtn.disabled = busy;
+    }
+  }
+
+  async function refreshMirrorSyncUi(hydrateInputs = false) {
+    if (api.isWeb || typeof api.mirrorSyncInfo !== 'function') return;
+    const gen = ext.contextGen;
+    try {
+      const info = await api.mirrorSyncInfo();
+      if (!info || gen !== ext.contextGen) return;
+      ext.mirrorSync = {
+        enabled: Boolean(info.enabled),
+        origin: String(info.origin || '').replace(/\/+$/, ''),
+        syncUpstreamToken: info.syncUpstreamToken !== false,
+        adminUsername: String(info.adminUsername || ''),
+        hasSession: Boolean(info.hasSession)
+      };
+      renderMirrorSyncUi(Boolean(hydrateInputs) && !ext.mirrorInputDirty);
+    } catch {}
+  }
+
+  function focusMirrorSettingsCard() {
+    const genTab = document.querySelector('#settings-nav [data-settings-tab="general"]');
+    if (genTab) genTab.click();
+    const scrollAndFocus = () => {
+      const modal = $('settings-modal');
+      if (!modal || modal.hidden) return;
+      const block = $('settings-mirror-sync-block');
+      if (block) {
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+        block.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+      }
+      $('settings-mirror-origin')?.focus();
+    };
+    requestAnimationFrame(() => requestAnimationFrame(scrollAndFocus));
+  }
+
+  function openMirrorSettingsCard() {
+    if (api.isWeb) return;
+    const modal = $('settings-modal');
+    if (modal && !modal.hidden) {
+      ext.pendingSettingsFocus = null;
+      focusMirrorSettingsCard();
+      return;
+    }
+    ext.pendingSettingsFocus = 'mirror-sync';
+    const accSettingsBtn = $('account-settings');
+    if (accSettingsBtn) accSettingsBtn.click();
+  }
+
+  if ($('an-mirror-sync-btn')) $('an-mirror-sync-btn').onclick = () => openMirrorSettingsCard();
+
+  for (const swId of ['settings-mirror-enabled', 'settings-mirror-sync-token']) {
+    const sw = $(swId);
+    if (sw) {
+      sw.onclick = () => {
+        ext.mirrorInputDirty = true;
+        setCompactSwitchChecked(sw, !getCompactSwitchChecked(sw));
+      };
+    }
+  }
+  for (const inpId of ['settings-mirror-origin', 'settings-mirror-username', 'settings-mirror-password']) {
+    const el = $(inpId);
+    if (el) {
+      el.oninput = () => {
+        ext.mirrorInputDirty = true;
+      };
+    }
+  }
+
+  if ($('settings-mirror-save-btn')) {
+    $('settings-mirror-save-btn').onclick = async () => {
+      if (api.isWeb || typeof api.mirrorSyncSave !== 'function' || ext.mirrorBusy) return;
+      const enabled = getCompactSwitchChecked($('settings-mirror-enabled'));
+      const syncUpstreamToken = getCompactSwitchChecked($('settings-mirror-sync-token'));
+      const origin = ($('settings-mirror-origin')?.value || '').trim();
+      const username = ($('settings-mirror-username')?.value || '').trim();
+      const password = $('settings-mirror-password')?.value || '';
+
+      if (enabled && !origin) {
+        message('启用自建服联动前，请先填写自建服 HTTPS 地址', true);
+        $('settings-mirror-origin')?.focus();
+        return;
+      }
+      ext.mirrorBusy = true;
+      renderMirrorSyncUi(false);
+      try {
+        const res = await api.mirrorSyncSave({
+          enabled,
+          origin,
+          syncUpstreamToken,
+          username: username || null,
+          password: password || null,
+          clear: false
+        });
+        if (res) {
+          ext.mirrorSync = {
+            enabled: Boolean(res.enabled),
+            origin: String(res.origin || '').replace(/\/+$/, ''),
+            syncUpstreamToken: res.syncUpstreamToken !== false,
+            adminUsername: String(res.adminUsername || ''),
+            hasSession: Boolean(res.hasSession)
+          };
+        }
+        ext.mirrorInputDirty = false;
+        renderMirrorSyncUi(true);
+        message(ext.mirrorSync.enabled ? '自建服联动同步已连接并保存' : '自建服联动配置已保存');
+      } catch (error) {
+        message(errorMessage(error, '保存自建服联动配置失败'), true);
+      } finally {
+        ext.mirrorBusy = false;
+        renderMirrorSyncUi(false);
+      }
+    };
+  }
+
+  if ($('settings-mirror-test-btn')) {
+    $('settings-mirror-test-btn').onclick = async () => {
+      if (api.isWeb || typeof api.mirrorSyncTrigger !== 'function' || ext.mirrorBusy) return;
+      ext.mirrorBusy = true;
+      renderMirrorSyncUi(false);
+      try {
+        const res = await api.mirrorSyncTrigger({ force: false });
+        if (res?.triggered) {
+          message(res.alreadyRunning ? '自建服源站同步已在运行中' : (res.message || '已同步触发自建服源站同步'));
+        } else if (res?.error) {
+          if (res.authExpired) ext.mirrorSync.hasSession = false;
+          message(res.error, true);
+        } else {
+          message('当前未启用自建服联动，请先保存开启', true);
+        }
+      } catch (error) {
+        message(errorMessage(error, '触发自建服同步失败'), true);
+      } finally {
+        ext.mirrorBusy = false;
+        renderMirrorSyncUi(false);
+      }
+    };
+  }
+
+  if ($('settings-mirror-clear-btn')) {
+    $('settings-mirror-clear-btn').onclick = async () => {
+      if (api.isWeb || typeof api.mirrorSyncSave !== 'function' || ext.mirrorBusy) return;
+      ext.mirrorBusy = true;
+      renderMirrorSyncUi(false);
+      try {
+        const res = await api.mirrorSyncSave({ clear: true, enabled: false, origin: '' });
+        ext.mirrorSync = {
+          enabled: Boolean(res?.enabled),
+          origin: String(res?.origin || ''),
+          syncUpstreamToken: res?.syncUpstreamToken !== false,
+          adminUsername: String(res?.adminUsername || ''),
+          hasSession: Boolean(res?.hasSession)
+        };
+        ext.mirrorInputDirty = false;
+        renderMirrorSyncUi(true);
+        message('已解除自建服联动并清除已存管理员会话');
+      } catch (error) {
+        message(errorMessage(error, '解除自建服联动失败'), true);
+      } finally {
+        ext.mirrorBusy = false;
+        renderMirrorSyncUi(false);
+      }
+    };
   }
 
   /* ---------------- API Origin Switcher (Settings & Login) ---------------- */
@@ -2118,6 +2817,9 @@
     ext.syncing = false;
     ext.testing = false;
     ext.testLaunching = false;
+    ext.storageInputDirty = false;
+    ext.mirrorInputDirty = false;
+    ext.pendingSettingsFocus = null;
     ext.lastSyncedAt = null;
     ext.sourcesCount = 0;
     ext.items = [];
@@ -2193,6 +2895,8 @@
       if (!user || api.isWeb) return;
       syncUserResultsWithRust();
       void refreshApiOriginUi();
+      void refreshStorageLocationUi(false);
+      void refreshMirrorSyncUi(false);
     },
 
     onShowTab: async () => {
@@ -2300,8 +3004,22 @@
     },
 
     onOpenSettings: () => {
+      if ($('settings-nodes-storage-block')) $('settings-nodes-storage-block').hidden = Boolean(api.isWeb);
+      if ($('settings-mirror-sync-block')) $('settings-mirror-sync-block').hidden = Boolean(api.isWeb);
       if ($('settings-api-origin-block')) $('settings-api-origin-block').hidden = Boolean(api.isWeb);
-      if (!api.isWeb) void refreshApiOriginUi();
+      if (!api.isWeb) {
+        ext.storageInputDirty = false;
+        ext.mirrorInputDirty = false;
+        renderStorageLocationUi(true, { forceHydrate: true });
+        renderMirrorSyncUi(true);
+        void refreshStorageLocationUi(true);
+        void refreshMirrorSyncUi(true);
+        void refreshApiOriginUi();
+        if (ext.pendingSettingsFocus === 'mirror-sync') {
+          ext.pendingSettingsFocus = null;
+          focusMirrorSettingsCard();
+        }
+      }
     },
 
     onClearCache: async () => {
@@ -2310,6 +3028,7 @@
       }
       if (state.tab === 'compose') refreshComposeEnhancements();
       if (state.tab === 'all-nodes') void loadAllNodesQuery({ silent: true });
+      void refreshStorageLocationUi(false);
     },
 
     onTestNodeResult: result => {
@@ -2339,6 +3058,7 @@
   hydrateIconSlots($('all-nodes'));
   if (!api.isWeb) {
     void refreshApiOriginUi();
+    void refreshMirrorSyncUi(false);
     if (state.user) syncUserResultsWithRust();
   }
 })();
