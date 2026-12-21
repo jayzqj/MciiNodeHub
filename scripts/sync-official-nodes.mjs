@@ -184,11 +184,17 @@ export async function runWithConcurrency(items, concurrency, worker) {
   const limit = Math.max(1, Math.min(3, Number(concurrency) || 3));
   const results = new Array(items.length);
   let cursor = 0;
+  let aborted = false;
   async function runner() {
-    while (true) {
+    while (!aborted) {
       const index = cursor++;
       if (index >= items.length) return;
-      results[index] = await worker(items[index], index);
+      try {
+        results[index] = await worker(items[index], index);
+      } catch (err) {
+        aborted = true;
+        throw err;
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => runner()));
@@ -789,6 +795,9 @@ export async function syncOfficialNodes({
       changedSourceFiles.push(finalCacheFile);
       sourcesSynced++;
     } catch (err) {
+      if (Number(err?.status) === 401 || /\bHTTP\s+401\b/i.test(String(err?.message || ''))) {
+        throw err;
+      }
       record.syncStatus = 'failed';
       record.syncNote = String(err?.status ? `http_${err.status}` : (err?.message || 'error')).slice(0, 160);
       sourcesFailed++;
@@ -821,6 +830,9 @@ export async function syncOfficialNodes({
       else ruleProfilesComplete = false;
     }
   } catch (err) {
+    if (Number(err?.status) === 401 || /\bHTTP\s+401\b/i.test(String(err?.message || ''))) {
+      throw err;
+    }
     ruleProfilesComplete = false;
     logger.warn?.(`[WARN] 拉取规则配置失败: ${err?.message || err}`);
   }
@@ -849,6 +861,9 @@ export async function syncOfficialNodes({
       });
     }
   } catch (err) {
+    if (Number(err?.status) === 401 || /\bHTTP\s+401\b/i.test(String(err?.message || ''))) {
+      throw err;
+    }
     subscriptionsComplete = false;
     logger.warn?.(`[WARN] 拉取订阅列表失败: ${err?.message || err}`);
   }

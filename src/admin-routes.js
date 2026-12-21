@@ -1239,6 +1239,11 @@ export function createAdminHandlers({
       const input = await bodyOf(req);
       return send(res, 200, await upstreamSync.updateConfig(input));
     }
+    if (path === '/api/admin/upstream-sync/login' && method === 'POST') {
+      if (!upstreamSync) throw new HttpError(503, '源站同步服务未启用');
+      const input = await bodyOf(req).catch(() => ({}));
+      return send(res, 200, await upstreamSync.refreshTokenByLogin(input));
+    }
     if (path === '/api/admin/upstream-sync/run' && method === 'POST') {
       if (!upstreamSync) throw new HttpError(503, '源站同步服务未启用');
       const input = await bodyOf(req).catch(() => ({}));

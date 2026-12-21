@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import ipaddr from 'ipaddr.js';
-import { isSealedText, PURPOSES, sealText, unsealText } from './crypto.js';
+import { isAlreadySealedForKey, isSealedText, PURPOSES, sealText, unsealText } from './crypto.js';
 import { HttpError } from './nodes.js';
 import { importSnapshot } from '../scripts/import-snapshot.mjs';
 import { syncOfficialNodes } from '../scripts/sync-official-nodes.mjs';
@@ -106,15 +106,23 @@ export function validateSyncTargetUrl(raw, { label = '地址', requireHttps = fa
   return parsed;
 }
 
+export function hasValidAuth(config) {
+  return Boolean(config?.upstreamToken || (config?.upstreamUsername && config?.upstreamPassword));
+}
+
 export function defaultConfigFromEnv(env = process.env) {
   const token = String(env.MCII_UPSTREAM_TOKEN || '').trim();
+  const upstreamUsername = String(env.MCII_UPSTREAM_USERNAME || '').trim();
+  const upstreamPassword = String(env.MCII_UPSTREAM_PASSWORD || '');
   const originRaw = String(env.MCII_UPSTREAM_ORIGIN || DEFAULT_ORIGIN).trim().replace(/\/+$/, '');
   const intervalRaw = Number(env.MCII_SYNC_INTERVAL_HOURS || 6);
   const intervalHours = Number.isFinite(intervalRaw) ? Math.min(168, Math.max(0.25, intervalRaw)) : 6;
   const detailsMode = VALID_DETAILS_MODES.has(env.MCII_SYNC_DETAILS_MODE) ? env.MCII_SYNC_DETAILS_MODE : 'first';
   return {
-    enabled: Boolean(token),
+    enabled: Boolean(token || (upstreamUsername && upstreamPassword)),
     upstreamOrigin: originRaw || DEFAULT_ORIGIN,
+    upstreamUsername,
+    upstreamPassword,
     upstreamToken: token,
     intervalHours,
     detailsMode,
@@ -149,16 +157,20 @@ export function emptyRuntimeState() {
   };
 }
 
-export function sealUpstreamSyncConfig(dataKey, config) {
+export function sealUpstreamSyncConfig(dataKey, config, { forcePlain = false } = {}) {
   const clone = structuredClone(config);
-  if (clone.upstreamToken && !isSealedText(clone.upstreamToken)) {
-    clone.upstreamToken = sealText(dataKey, PURPOSES.appSecret, clone.upstreamToken);
+  const shouldSeal = val => Boolean(val) && (forcePlain || !isAlreadySealedForKey(dataKey, PURPOSES.appSecret, val));
+  if (shouldSeal(clone.upstreamToken)) {
+    clone.upstreamToken = sealText(dataKey, PURPOSES.appSecret, clone.upstreamToken, { forcePlain });
   }
-  if (clone.wecom?.webhookUrl && !isSealedText(clone.wecom.webhookUrl)) {
-    clone.wecom.webhookUrl = sealText(dataKey, PURPOSES.appSecret, clone.wecom.webhookUrl);
+  if (shouldSeal(clone.upstreamPassword)) {
+    clone.upstreamPassword = sealText(dataKey, PURPOSES.appSecret, clone.upstreamPassword, { forcePlain });
   }
-  if (clone.wecom?.secret && !isSealedText(clone.wecom.secret)) {
-    clone.wecom.secret = sealText(dataKey, PURPOSES.appSecret, clone.wecom.secret);
+  if (shouldSeal(clone.wecom?.webhookUrl)) {
+    clone.wecom.webhookUrl = sealText(dataKey, PURPOSES.appSecret, clone.wecom.webhookUrl, { forcePlain });
+  }
+  if (shouldSeal(clone.wecom?.secret)) {
+    clone.wecom.secret = sealText(dataKey, PURPOSES.appSecret, clone.wecom.secret, { forcePlain });
   }
   return clone;
 }
@@ -175,6 +187,8 @@ export function unsealUpstreamSyncConfig(dataKey, stored) {
   return {
     enabled: Boolean(stored.enabled),
     upstreamOrigin: String(stored.upstreamOrigin || DEFAULT_ORIGIN).trim().replace(/\/+$/, ''),
+    upstreamUsername: String(stored.upstreamUsername || '').trim(),
+    upstreamPassword: safeUnseal(stored.upstreamPassword),
     upstreamToken: safeUnseal(stored.upstreamToken),
     intervalHours: Number.isFinite(Number(stored.intervalHours))
       ? Math.min(168, Math.max(0.25, Number(stored.intervalHours)))
@@ -200,6 +214,9 @@ export function toPublicUpstreamSyncConfig(config) {
   return {
     enabled: Boolean(config?.enabled),
     upstreamOrigin: String(config?.upstreamOrigin || DEFAULT_ORIGIN),
+    upstreamUsername: String(config?.upstreamUsername || ''),
+    hasPassword: Boolean(config?.upstreamPassword),
+    passwordMasked: config?.upstreamPassword ? '已加密保存' : '',
     hasToken: Boolean(config?.upstreamToken),
     tokenMasked: maskTokenDisplay(config?.upstreamToken),
     intervalHours: Number(config?.intervalHours || 6),
@@ -283,6 +300,24 @@ export function normalizeUpstreamSyncInput(input, prevConfig, { allowLocalOrigin
     allowLocalOrigin
   }).origin;
 
+  let upstreamUsername = String(prevConfig.upstreamUsername || '').trim();
+  if (src.upstreamUsername !== undefined) {
+    upstreamUsername = String(src.upstreamUsername || '').trim();
+    if (/[\r\n]/.test(upstreamUsername) || upstreamUsername.length > 254) {
+      throw new HttpError(422, '源站登录账号格式无效');
+    }
+  }
+
+  let upstreamPassword = String(prevConfig.upstreamPassword || '');
+  if (src.clearPassword === true) {
+    upstreamPassword = '';
+  } else if (typeof src.upstreamPassword === 'string' && src.upstreamPassword.length > 0) {
+    if (Buffer.byteLength(src.upstreamPassword, 'utf8') > 512) {
+      throw new HttpError(422, '源站登录密码长度超出限制');
+    }
+    upstreamPassword = src.upstreamPassword;
+  }
+
   let upstreamToken = prevConfig.upstreamToken || '';
   if (src.clearToken === true) {
     upstreamToken = '';
@@ -313,13 +348,15 @@ export function normalizeUpstreamSyncInput(input, prevConfig, { allowLocalOrigin
     requireCompleteIfEnabled: true
   });
 
-  if (enabled && !upstreamToken) {
-    throw new HttpError(422, '启用定时同步前请先填写上游源站登录 Token');
+  if (enabled && !hasValidAuth({ upstreamToken, upstreamUsername, upstreamPassword })) {
+    throw new HttpError(422, '启用定时同步前请先配置源站账号密码或登录 Token');
   }
 
   return {
     enabled,
     upstreamOrigin,
+    upstreamUsername,
+    upstreamPassword,
     upstreamToken,
     intervalHours,
     detailsMode,
@@ -388,6 +425,9 @@ export function formatWecomText({ siteName = 'MCII 节点共享', record }) {
     `失败来源：${Number(record.sourcesFailed || 0)} 个`,
     `时间：${timeText}`
   ];
+  if (record.tokenRefreshed) {
+    lines.push('凭证状态：已自动重登续期');
+  }
   if (record.error) {
     lines.push(`摘要：${String(record.error).slice(0, 180)}`);
   }
@@ -526,7 +566,15 @@ export function createUpstreamSyncService({
 }) {
   const notifier = createWecomNotifier({ fetchImpl });
   let cachedConfig = null;
+  let configGen = 0;
+  let configWriteChain = Promise.resolve();
   let runtime = emptyRuntimeState();
+
+  function withConfigLock(fn) {
+    const next = configWriteChain.then(fn, fn);
+    configWriteChain = next.catch(() => {});
+    return next;
+  }
   let history = [];
   let initialized = false;
   let loadPromise = null;
@@ -549,7 +597,7 @@ export function createUpstreamSyncService({
   }
 
   function hasSensitiveCredentials(cfg) {
-    return Boolean(cfg?.upstreamToken || cfg?.wecom?.webhookUrl || cfg?.wecom?.secret);
+    return Boolean(cfg?.upstreamToken || cfg?.upstreamPassword || cfg?.wecom?.webhookUrl || cfg?.wecom?.secret);
   }
 
   async function loadAll() {
@@ -565,8 +613,8 @@ export function createUpstreamSyncService({
       } else {
         cachedConfig = defaultConfigFromEnv(env);
         // 仅在配置了 dataKey 时才把 env 中的凭证加密落盘；无密钥时仅内存持有，绝不写明文
-        if (cachedConfig.upstreamToken && dataKey) {
-          await writeSettingRow(SETTINGS_KEY, sealUpstreamSyncConfig(dataKey, cachedConfig));
+        if (hasSensitiveCredentials(cachedConfig) && dataKey) {
+          await writeSettingRow(SETTINGS_KEY, sealUpstreamSyncConfig(dataKey, cachedConfig, { forcePlain: true }));
         }
       }
 
@@ -624,7 +672,7 @@ export function createUpstreamSyncService({
   }
 
   function computeNextRunAt(config) {
-    if (!config?.enabled || !config?.upstreamToken) return null;
+    if (!config?.enabled || !hasValidAuth(config)) return null;
     const intervalMs = Math.round(Math.min(168, Math.max(0.25, Number(config.intervalHours || 6))) * 3600 * 1000);
     // [P1] 以 max(lastSyncedAt, lastAttemptAt) 为基准计算下次执行时间，防止持续失败时每 60 秒高频重试告警
     const syncedMs = runtime.lastSyncedAt ? Date.parse(runtime.lastSyncedAt) : 0;
@@ -647,7 +695,7 @@ export function createUpstreamSyncService({
   function scheduleNext() {
     clearTimer();
     // [P2] 遵守服务端 enableScheduler=false：未启动调度器时绝不挂起后台定时器
-    if (stopped || !schedulerActive || !cachedConfig?.enabled || !cachedConfig?.upstreamToken) {
+    if (stopped || !schedulerActive || !cachedConfig?.enabled || !hasValidAuth(cachedConfig)) {
       runtime.nextRunAt = null;
       return;
     }
@@ -673,17 +721,129 @@ export function createUpstreamSyncService({
 
   async function updateConfig(input) {
     await loadAll();
-    const next = normalizeUpstreamSyncInput(input, cachedConfig, { allowLocalOrigin });
-    // [P1] 未配置 MCII_DATA_KEY 时禁止明文落盘保存任何敏感凭据
-    if (!dataKey && hasSensitiveCredentials(next)) {
+    return withConfigLock(async () => {
+      const next = normalizeUpstreamSyncInput(input, cachedConfig, { allowLocalOrigin });
+      // [P1] 未配置 MCII_DATA_KEY 时禁止明文落盘保存任何敏感凭据
+      if (!dataKey && hasSensitiveCredentials(next)) {
+        throw new HttpError(503, '服务端未配置 MCII_DATA_KEY，无法加密保存凭据');
+      }
+      const sealed = dataKey ? sealUpstreamSyncConfig(dataKey, next, { forcePlain: true }) : next;
+      await writeSettingRow(SETTINGS_KEY, sealed);
+      configGen += 1;
+      cachedConfig = next;
+      scheduleNext();
+      await persistState();
+      return {
+        config: toPublicUpstreamSyncConfig(cachedConfig),
+        runtime: { ...runtime },
+        history: history.slice(0, MAX_HISTORY)
+      };
+    });
+  }
+
+  async function loginUpstream({ origin, username, password }) {
+    const parsedOrigin = validateSyncTargetUrl(origin || DEFAULT_ORIGIN, {
+      label: '上游源站地址',
+      requireHttps: false,
+      allowLocalOrigin
+    });
+    const cleanUser = String(username || '').trim();
+    const cleanPass = String(password || '');
+    if (!cleanUser || !cleanPass) {
+      throw new HttpError(422, '请填写完整的源站登录账号与密码');
+    }
+    const loginUrl = `${parsedOrigin.origin}/api/auth/login`;
+    const controller = new AbortController();
+    const timerHandle = setTimeout(() => controller.abort(), 15000);
+    let res;
+    let text = '';
+    try {
+      res = await fetchImpl(loginUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'MCII-NodeHub-Sync/1.0'
+        },
+        body: JSON.stringify({ username: cleanUser, password: cleanPass }),
+        redirect: 'error',
+        signal: controller.signal
+      });
+      text = await res.text().catch(() => '');
+    } catch (err) {
+      const safeMsg = sanitizeSecretError(err, [cleanPass]);
+      throw new Error(`源站账号登录请求失败: ${safeMsg}`);
+    } finally {
+      clearTimeout(timerHandle);
+    }
+    let data = null;
+    try { data = JSON.parse(text); } catch {}
+    if (!res.ok) {
+      const detail = sanitizeSecretError(data?.error || `HTTP ${res.status}`, [cleanPass]);
+      throw new Error(`源站账号登录失败 (HTTP ${res.status}): ${detail}`);
+    }
+    const newToken = String(data?.token || '').trim();
+    if (!newToken || /[\r\n]/.test(newToken) || newToken.length > 512) {
+      throw new Error('源站账号登录成功但未返回有效 Token');
+    }
+    return { token: newToken, origin: parsedOrigin.origin };
+  }
+
+  async function refreshTokenByLogin(input = {}) {
+    await loadAll();
+    if (!dataKey) {
       throw new HttpError(503, '服务端未配置 MCII_DATA_KEY，无法加密保存凭据');
     }
-    const sealed = dataKey ? sealUpstreamSyncConfig(dataKey, next) : next;
-    await writeSettingRow(SETTINGS_KEY, sealed);
-    cachedConfig = next;
-    scheduleNext();
-    await persistState();
-    return getStatus();
+    const startGen = configGen;
+    const baseCfg = structuredClone(cachedConfig);
+    const src = input && typeof input === 'object' ? input : {};
+    const targetOriginRaw = src.upstreamOrigin !== undefined
+      ? String(src.upstreamOrigin || '').trim()
+      : baseCfg.upstreamOrigin;
+    const username = src.upstreamUsername !== undefined
+      ? String(src.upstreamUsername || '').trim()
+      : String(baseCfg.upstreamUsername || '').trim();
+    if (/[\r\n]/.test(username) || username.length > 254) {
+      throw new HttpError(422, '源站登录账号格式无效');
+    }
+    const hasNewPass = typeof src.upstreamPassword === 'string' && src.upstreamPassword.length > 0;
+    const password = hasNewPass
+      ? src.upstreamPassword
+      : String(baseCfg.upstreamPassword || '');
+    if (hasNewPass && Buffer.byteLength(password, 'utf8') > 512) {
+      throw new HttpError(422, '源站登录密码长度超出限制');
+    }
+    if (!username || !password) {
+      throw new HttpError(422, '请填写源站登录账号与密码后再试');
+    }
+    let loginResult;
+    try {
+      loginResult = await loginUpstream({ origin: targetOriginRaw, username, password });
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(502, sanitizeSecretError(err, [password]));
+    }
+    return withConfigLock(async () => {
+      if (configGen !== startGen) {
+        throw new HttpError(409, '同步配置已在登录验证期间发生变更，请刷新后重试');
+      }
+      const next = {
+        ...cachedConfig,
+        upstreamOrigin: loginResult.origin,
+        upstreamUsername: username,
+        upstreamPassword: password,
+        upstreamToken: loginResult.token
+      };
+      await writeSettingRow(SETTINGS_KEY, sealUpstreamSyncConfig(dataKey, next, { forcePlain: true }));
+      configGen += 1;
+      cachedConfig = next;
+      scheduleNext();
+      await persistState();
+      return {
+        config: toPublicUpstreamSyncConfig(cachedConfig),
+        runtime: { ...runtime },
+        history: history.slice(0, MAX_HISTORY)
+      };
+    });
   }
 
   async function executeRun({ trigger = 'manual', force = false } = {}) {
@@ -691,10 +851,11 @@ export function createUpstreamSyncService({
     if (runtime.running) {
       throw new HttpError(409, '同步任务正在执行中，请稍候查看结果');
     }
-    if (!cachedConfig?.upstreamToken) {
-      throw new HttpError(422, '请先配置并保存上游源站登录 Token');
+    if (!hasValidAuth(cachedConfig)) {
+      throw new HttpError(422, '请先配置源站账号密码或登录 Token');
     }
 
+    let runConfigGen = configGen;
     const cfgSnapshot = structuredClone(cachedConfig);
     const startedMs = Date.now();
     const startedAt = new Date(startedMs).toISOString();
@@ -710,6 +871,8 @@ export function createUpstreamSyncService({
     };
 
     const job = (async () => {
+      let activeToken = cfgSnapshot.upstreamToken || '';
+      let tokenPersistError = null;
       let record = {
         id: runId,
         trigger,
@@ -723,16 +886,61 @@ export function createUpstreamSyncService({
         reconciledDisabled: 0,
         reconciledRestored: 0,
         sourcesFailed: 0,
+        tokenRefreshed: false,
         notifyStatus: 'skipped',
         notifyError: null,
         error: null
       };
+
+      async function performReloginAndPersist() {
+        const res = await loginUpstream({
+          origin: cfgSnapshot.upstreamOrigin,
+          username: cfgSnapshot.upstreamUsername,
+          password: cfgSnapshot.upstreamPassword
+        });
+        activeToken = res.token;
+        cfgSnapshot.upstreamToken = res.token;
+        await withConfigLock(async () => {
+          if (!cachedConfig || configGen !== runConfigGen) {
+            // 管理员已在同步运行期间更新了配置/账号，绝不用旧快照登录结果覆盖新配置
+            record.tokenRefreshed = false;
+            return;
+          }
+          const nextCfg = {
+            ...cachedConfig,
+            upstreamToken: res.token
+          };
+          if (dataKey) {
+            try {
+              await writeSettingRow(SETTINGS_KEY, sealUpstreamSyncConfig(dataKey, nextCfg, { forcePlain: true }));
+              configGen += 1;
+              runConfigGen = configGen;
+              cachedConfig = nextCfg;
+              record.tokenRefreshed = true;
+              tokenPersistError = null;
+            } catch (err) {
+              tokenPersistError = err;
+              record.tokenRefreshed = false;
+              logger.warn?.(`[UPSTREAM-SYNC] 持久化续期 Token 失败: ${sanitizeErrorMessage(err)}`);
+            }
+          } else {
+            configGen += 1;
+            runConfigGen = configGen;
+            cachedConfig = nextCfg;
+            record.tokenRefreshed = true;
+          }
+        });
+      }
+
       try {
         mkdirSync(cacheDir, { recursive: true });
-        const syncRes = await syncFn({
+        if (!activeToken && cfgSnapshot.upstreamUsername && cfgSnapshot.upstreamPassword) {
+          await performReloginAndPersist();
+        }
+        const runSyncOnce = () => syncFn({
           origin: cfgSnapshot.upstreamOrigin,
           outDir: cacheDir,
-          token: cfgSnapshot.upstreamToken,
+          token: activeToken,
           detailsMode: cfgSnapshot.detailsMode,
           concurrency: 2,
           intervalMs: 150,
@@ -741,6 +949,22 @@ export function createUpstreamSyncService({
           fetchImpl,
           logger
         });
+
+        let syncRes;
+        try {
+          syncRes = await runSyncOnce();
+        } catch (syncErr) {
+          if (
+            classifySyncError(syncErr) === 'auth_expired' &&
+            cfgSnapshot.upstreamUsername &&
+            cfgSnapshot.upstreamPassword
+          ) {
+            await performReloginAndPersist();
+            syncRes = await runSyncOnce();
+          } else {
+            throw syncErr;
+          }
+        }
 
         const importedBefore = readImportedVersions(cacheDir);
         const pending = computePendingImports(cacheDir, importedBefore);
@@ -782,14 +1006,12 @@ export function createUpstreamSyncService({
         }
 
         const catalogIncomplete = syncRes?.catalogComplete === false;
-        record.status = (record.sourcesFailed > 0 || catalogIncomplete) ? 'partial_failure' : 'ok';
-        if (record.sourcesFailed > 0 && catalogIncomplete) {
-          record.error = `有 ${record.sourcesFailed} 个来源拉取失败，且目录分页未完整结束`;
-        } else if (record.sourcesFailed > 0) {
-          record.error = `有 ${record.sourcesFailed} 个来源拉取失败`;
-        } else if (catalogIncomplete) {
-          record.error = '目录分页未完整结束，已跳过下架对账';
-        }
+        record.status = (record.sourcesFailed > 0 || catalogIncomplete || tokenPersistError) ? 'partial_failure' : 'ok';
+        const errParts = [];
+        if (record.sourcesFailed > 0) errParts.push(`有 ${record.sourcesFailed} 个来源拉取失败`);
+        if (catalogIncomplete) errParts.push('目录分页未完整结束，已跳过下架对账');
+        if (tokenPersistError) errParts.push(`续期凭证持久化失败: ${sanitizeErrorMessage(tokenPersistError)}`);
+        if (errParts.length) record.error = errParts.join('；');
         if (record.status === 'ok') {
           runtime.lastSyncedAt = syncRes?.syncedAt || new Date().toISOString();
         }
@@ -806,7 +1028,7 @@ export function createUpstreamSyncService({
       } catch (err) {
         const cls = classifySyncError(err);
         record.status = cls === 'auth_expired' ? 'auth_expired' : (cls === 'rate_limited' ? 'rate_limited' : 'error');
-        record.error = sanitizeSecretError(err, [cfgSnapshot.upstreamToken, cfgSnapshot.wecom?.webhookUrl, cfgSnapshot.wecom?.secret]);
+        record.error = sanitizeSecretError(err, [cfgSnapshot.upstreamToken, cfgSnapshot.upstreamPassword, cfgSnapshot.wecom?.webhookUrl, cfgSnapshot.wecom?.secret]);
         safeWriteSyncState({
           ...(readSyncState(cacheDir) || {}),
           lastAttemptAt: startedAt,
@@ -921,6 +1143,7 @@ export function createUpstreamSyncService({
   return {
     getStatus,
     updateConfig,
+    refreshTokenByLogin,
     triggerRun: opts => executeRun({ trigger: 'manual', force: Boolean(opts?.force) }),
     testNotify,
     startScheduler,

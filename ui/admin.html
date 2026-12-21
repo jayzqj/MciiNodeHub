@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>运维管理后台 · MCII 节点共享</title>
   <link rel="icon" href="/favicon.svg">
-  <link rel="stylesheet" href="/admin.css?v=108">
-  <script src="/icons.js?v=108" defer></script>
-  <script src="/flags.js?v=108" defer></script>
-  <script src="/admin.js?v=108" defer></script>
+  <link rel="stylesheet" href="/admin.css?v=109">
+  <script src="/icons.js?v=109" defer></script>
+  <script src="/flags.js?v=109" defer></script>
+  <script src="/admin.js?v=109" defer></script>
 </head>
 <body>
   <!-- 登录界面 -->
@@ -892,7 +892,7 @@
             <div class="adm-card adm-sync-save-bar">
               <div>
                 <h3>调度策略与通知配置</h3>
-                <p class="adm-muted">保存后立即重排进程内定时器；所有 Token、Webhook 与 Secret 均采用 AES-256-GCM 加密存储。</p>
+                <p class="adm-muted">保存后立即重排进程内定时器；所有源站密码、Token、Webhook 与 Secret 均采用 AES-256-GCM 加密存储。</p>
               </div>
               <button type="submit" class="adm-btn adm-btn-primary" id="admin-sync-save">
                 <span data-icon-slot="check"></span>
@@ -928,15 +928,41 @@
                   <input class="adm-input" name="upstreamOrigin" type="url" maxlength="200" placeholder="https://proxy.mcii.cc">
                 </label>
 
-                <div class="adm-field">
-                  <div class="adm-sync-field-head">
-                    <span>源站登录 Token</span>
-                    <div class="adm-sync-secret-meta" id="sync-token-meta">
-                      <span class="adm-tag" id="sync-token-badge">未配置</span>
-                      <button type="button" class="adm-sync-clear-btn" id="sync-token-clear-btn" hidden>清空已存凭证</button>
+                <div class="adm-sync-auth-box">
+                  <label class="adm-field">
+                    <span>源站登录账号（自动续期）</span>
+                    <input class="adm-input" name="upstreamUsername" type="text" maxlength="254" autocomplete="off" placeholder="源站邮箱或用户名（Token 过期自动重登续期）">
+                  </label>
+
+                  <div class="adm-field">
+                    <div class="adm-sync-field-head">
+                      <span>源站登录密码</span>
+                      <div class="adm-sync-secret-meta" id="sync-password-meta">
+                        <span class="adm-tag" id="sync-password-badge">未配置</span>
+                        <button type="button" class="adm-sync-clear-btn" id="sync-password-clear-btn" hidden>清空已存密码</button>
+                      </div>
                     </div>
+                    <input class="adm-input" name="upstreamPassword" type="password" maxlength="512" autocomplete="new-password" placeholder="源站登录密码（AES-256-GCM 加密存储）">
                   </div>
-                  <input class="adm-input" name="upstreamToken" type="password" autocomplete="new-password" placeholder="粘贴上游站点 Bearer Token">
+
+                  <div class="adm-field">
+                    <div class="adm-sync-field-head">
+                      <span>源站登录 Token</span>
+                      <div class="adm-sync-secret-meta" id="sync-token-meta">
+                        <span class="adm-tag" id="sync-token-badge">未配置</span>
+                        <button type="button" class="adm-sync-clear-btn" id="sync-token-clear-btn" hidden>清空已存凭证</button>
+                      </div>
+                    </div>
+                    <input class="adm-input" name="upstreamToken" type="password" autocomplete="new-password" placeholder="粘贴上游站点 Bearer Token">
+                  </div>
+
+                  <div class="adm-sync-token-bar">
+                    <span class="adm-muted">Token 过期将自动使用上方账号重登续期，也可立即手动换取最新凭证</span>
+                    <button type="button" class="adm-btn adm-btn-ghost" id="sync-login-refresh-btn">
+                      <span data-icon-slot="refresh" id="sync-login-refresh-icon"></span>
+                      <span id="sync-login-refresh-label">用账号登录获取 Token</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div class="adm-form-grid">

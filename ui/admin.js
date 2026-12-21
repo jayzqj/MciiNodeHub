@@ -36,7 +36,7 @@
     syncWasRunning: false,
     syncReqSeq: 0,
     syncPollFailures: 0,
-    syncClearFlags: { token: false, webhook: false, secret: false },
+    syncClearFlags: { token: false, password: false, webhook: false, secret: false },
     mailPreviewPurpose: 'register',
     reasons: [],
     switches: {},
@@ -1669,7 +1669,8 @@
         badge.textContent = '保存后将清空';
       } else if (hasSecret) {
         badge.classList.add('is-ok');
-        badge.append(icons.createIcon('lock'), document.createTextNode(`已保存：${masked || '已加密'}`));
+        const labelText = !masked || masked === '已加密保存' ? '已加密保存' : `已保存：${masked}`;
+        badge.append(icons.createIcon('lock'), document.createTextNode(labelText));
       } else {
         badge.textContent = '未配置';
       }
@@ -1689,10 +1690,12 @@
     if (!form) return;
     const f = form.elements;
     const wecom = cfg.wecom || {};
-    state.syncClearFlags = { token: false, webhook: false, secret: false };
+    state.syncClearFlags = { token: false, password: false, webhook: false, secret: false };
 
     setSwitch('syncEnabled', Boolean(cfg.enabled));
     f.upstreamOrigin.value = cfg.upstreamOrigin || 'https://proxy.mcii.cc';
+    f.upstreamUsername.value = cfg.upstreamUsername || '';
+    f.upstreamPassword.value = '';
     f.upstreamToken.value = '';
     f.intervalHours.value = cfg.intervalHours !== undefined && cfg.intervalHours !== null ? String(cfg.intervalHours) : '6';
     selectInstances.get('sync-details-mode')?.setValue(cfg.detailsMode || 'first');
@@ -1708,6 +1711,17 @@
     f.wecomToUser.value = wecom.toUser || '@all';
     f.wecomApiOrigin.value = wecom.apiOrigin || 'https://qyapi.weixin.qq.com';
 
+    renderSecretFieldMeta({
+      badgeId: 'sync-password-badge',
+      clearBtnId: 'sync-password-clear-btn',
+      inputEl: f.upstreamPassword,
+      hasSecret: Boolean(cfg.hasPassword),
+      masked: cfg.passwordMasked || '已加密保存',
+      flagKey: 'password',
+      emptyPlaceholder: '源站登录密码（AES-256-GCM 加密存储）',
+      savedPlaceholder: '留空保持现有密码不变',
+      clearLabel: '清空已存密码'
+    });
     renderSecretFieldMeta({
       badgeId: 'sync-token-badge',
       clearBtnId: 'sync-token-clear-btn',
@@ -1772,7 +1786,7 @@
       title.textContent = '暂无同步执行记录';
       const desc = document.createElement('p');
       desc.className = 'adm-muted';
-      desc.textContent = '配置上游源站 Token 并保存后，可点击右上角「立即增量同步」运行首次同步。';
+      desc.textContent = '配置上游源站账号密码或 Token 并保存后，可点击右上角「立即增量同步」运行首次同步。';
       empty.append(title, desc);
       td.append(empty);
       tr.append(td);
@@ -1834,6 +1848,7 @@
       if (restored > 0) mWrap.append(buildMetricChip('恢复', `+${restored}`, 'is-ok'));
       if (disabled > 0) mWrap.append(buildMetricChip('下架', `-${disabled}`, 'is-warn'));
       if (failed > 0) mWrap.append(buildMetricChip('失败', failed, 'is-danger'));
+      if (item.tokenRefreshed) mWrap.append(buildMetricChip('续期', '已重登', 'is-ok'));
       tdMetrics.append(mWrap);
 
       // 5. 耗时
@@ -1911,9 +1926,10 @@
         const nextText = cfg.enabled && rt.nextRunAt ? ` · 下次定时执行 ${fmtDate(rt.nextRunAt)}` : '';
         heroSummary.textContent = `最近同步完成于 ${fmtDate(rt.lastSyncedAt)}（${lastMeta.label}）${nextText}`;
       } else {
-        heroSummary.textContent = cfg.hasToken
+        const hasAuth = Boolean(cfg.hasToken || (cfg.upstreamUsername && cfg.hasPassword));
+        heroSummary.textContent = hasAuth
           ? '尚未执行过源站同步，可点击右侧按钮手动触发或开启定时调度。'
-          : '请先在下方填写上游源站登录 Token 并保存，再触发首次同步。';
+          : '请先在下方配置上游源站账号密码或登录 Token 并保存，再触发首次同步。';
       }
     }
 
@@ -2092,7 +2108,7 @@
 
   const syncFormEl = $('admin-sync-form');
   if (syncFormEl) {
-    const bindClearBtn = (btnId, flagKey, inputName, badgeId, hasGetter, maskedGetter, emptyPh, savedPh, clearLbl) => {
+    const bindClearBtn = (btnId, flagKey, inputName, badgeId, hasGetter, maskedGetter, emptyPh, savedPh, clearLbl, trimInput = true) => {
       const btn = $(btnId);
       const inputEl = syncFormEl.elements[inputName];
       if (btn) {
@@ -2114,7 +2130,8 @@
       }
       if (inputEl) {
         inputEl.addEventListener('input', () => {
-          if (inputEl.value.trim() && state.syncClearFlags[flagKey]) {
+          const hasTyped = trimInput ? Boolean(inputEl.value.trim()) : inputEl.value.length > 0;
+          if (hasTyped && state.syncClearFlags[flagKey]) {
             state.syncClearFlags[flagKey] = false;
             renderSecretFieldMeta({
               badgeId,
@@ -2132,6 +2149,12 @@
       }
     };
 
+    bindClearBtn(
+      'sync-password-clear-btn', 'password', 'upstreamPassword', 'sync-password-badge',
+      () => Boolean(state.syncData?.config?.hasPassword),
+      () => state.syncData?.config?.passwordMasked || '已加密保存',
+      '源站登录密码（AES-256-GCM 加密存储）', '留空保持现有密码不变', '清空已存密码', false
+    );
     bindClearBtn(
       'sync-token-clear-btn', 'token', 'upstreamToken', 'sync-token-badge',
       () => Boolean(state.syncData?.config?.hasToken),
@@ -2160,16 +2183,40 @@
         f.intervalHours.focus();
         return;
       }
+      const enabled = getSwitch('syncEnabled');
+      const upstreamOrigin = f.upstreamOrigin.value.trim() || 'https://proxy.mcii.cc';
+      const upstreamUsername = f.upstreamUsername.value.trim();
+      const upstreamPassword = f.upstreamPassword.value;
+      const clearPassword = Boolean(state.syncClearFlags.password);
+      const upstreamToken = f.upstreamToken.value.trim();
+      const clearToken = Boolean(state.syncClearFlags.token);
+
+      const prevCfg = state.syncData?.config || {};
+      const effectiveHasToken = Boolean(upstreamToken || (!clearToken && prevCfg.hasToken));
+      const effectiveHasPassword = Boolean(upstreamPassword.length > 0 || (!clearPassword && prevCfg.hasPassword));
+      const effectiveHasAccountAuth = Boolean(upstreamUsername && effectiveHasPassword);
+
+      if (enabled && !effectiveHasToken && !effectiveHasAccountAuth) {
+        toast('启用定时同步前，请先配置源站账号密码或登录 Token', true);
+        if (!upstreamUsername) f.upstreamUsername.focus();
+        else if (!effectiveHasPassword) f.upstreamPassword.focus();
+        else f.upstreamToken.focus();
+        return;
+      }
+
       const saveBtn = $('admin-sync-save');
       if (saveBtn) saveBtn.disabled = true;
       const reqSeq = ++state.syncReqSeq;
       stopSyncPolling();
       try {
         const data = await request('/api/admin/upstream-sync', {
-          enabled: getSwitch('syncEnabled'),
-          upstreamOrigin: f.upstreamOrigin.value.trim() || 'https://proxy.mcii.cc',
-          upstreamToken: f.upstreamToken.value.trim(),
-          clearToken: Boolean(state.syncClearFlags.token),
+          enabled,
+          upstreamOrigin,
+          upstreamUsername,
+          upstreamPassword,
+          clearPassword,
+          upstreamToken,
+          clearToken,
           intervalHours,
           detailsMode: getSelectValue('sync-details-mode', 'first'),
           reconcileCatalog: getSwitch('syncReconcile'),
@@ -2189,6 +2236,87 @@
         if (state.syncWasRunning && isSyncPanelActive()) scheduleSyncPolling();
       } finally {
         if (saveBtn) saveBtn.disabled = false;
+      }
+    };
+  }
+
+  const syncLoginRefreshBtn = $('sync-login-refresh-btn');
+  if (syncLoginRefreshBtn && syncFormEl) {
+    syncLoginRefreshBtn.onclick = async () => {
+      if (syncLoginRefreshBtn.disabled) return;
+      const f = syncFormEl.elements;
+      const upstreamOrigin = f.upstreamOrigin.value.trim() || 'https://proxy.mcii.cc';
+      const upstreamUsername = f.upstreamUsername.value.trim();
+      const upstreamPassword = f.upstreamPassword.value;
+      const prevCfg = state.syncData?.config || {};
+      const hasEffectivePassword = Boolean(upstreamPassword.length > 0 || (!state.syncClearFlags.password && prevCfg.hasPassword));
+
+      if (!upstreamUsername) {
+        toast('请先填写源站登录账号', true);
+        f.upstreamUsername.focus();
+        return;
+      }
+      if (!hasEffectivePassword) {
+        toast('请先填写源站登录密码', true);
+        f.upstreamPassword.focus();
+        return;
+      }
+
+      const body = { upstreamOrigin, upstreamUsername };
+      if (upstreamPassword.length > 0) body.upstreamPassword = upstreamPassword;
+
+      const label = $('sync-login-refresh-label');
+      syncLoginRefreshBtn.disabled = true;
+      syncLoginRefreshBtn.classList.add('is-loading');
+      if (label) label.textContent = '登录获取中…';
+      const reqSeq = ++state.syncReqSeq;
+      stopSyncPolling();
+      try {
+        const data = await request('/api/admin/upstream-sync/login', body, 'POST');
+        if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return;
+        state.syncPollFailures = 0;
+        state.syncData = data;
+        const cfg = data?.config || {};
+        state.syncClearFlags.password = false;
+        state.syncClearFlags.token = false;
+        f.upstreamOrigin.value = cfg.upstreamOrigin || upstreamOrigin;
+        f.upstreamUsername.value = cfg.upstreamUsername || upstreamUsername;
+        f.upstreamPassword.value = '';
+        f.upstreamToken.value = '';
+        renderSecretFieldMeta({
+          badgeId: 'sync-password-badge',
+          clearBtnId: 'sync-password-clear-btn',
+          inputEl: f.upstreamPassword,
+          hasSecret: Boolean(cfg.hasPassword),
+          masked: cfg.passwordMasked || '已加密保存',
+          flagKey: 'password',
+          emptyPlaceholder: '源站登录密码（AES-256-GCM 加密存储）',
+          savedPlaceholder: '留空保持现有密码不变',
+          clearLabel: '清空已存密码'
+        });
+        renderSecretFieldMeta({
+          badgeId: 'sync-token-badge',
+          clearBtnId: 'sync-token-clear-btn',
+          inputEl: f.upstreamToken,
+          hasSecret: Boolean(cfg.hasToken),
+          masked: cfg.tokenMasked,
+          flagKey: 'token',
+          emptyPlaceholder: '粘贴上游站点 Bearer Token',
+          savedPlaceholder: '留空保持现有凭证不变',
+          clearLabel: '清空已存凭证'
+        });
+        renderSyncRuntimeAndKpis(data);
+        state.syncWasRunning = Boolean(data?.runtime?.running);
+        if (state.syncWasRunning && isSyncPanelActive()) scheduleSyncPolling();
+        toast('已登录源站并加密保存最新 Token');
+      } catch (err) {
+        if (reqSeq !== state.syncReqSeq || $('admin-shell').hidden) return;
+        toast(err.message, true);
+        if (state.syncWasRunning && isSyncPanelActive()) scheduleSyncPolling();
+      } finally {
+        syncLoginRefreshBtn.disabled = false;
+        syncLoginRefreshBtn.classList.remove('is-loading');
+        if (label) label.textContent = '用账号登录获取 Token';
       }
     };
   }
