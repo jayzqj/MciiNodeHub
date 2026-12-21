@@ -829,6 +829,15 @@
 
   /* ---------------- Country & Provider Pickers ---------------- */
 
+  const PINNED_TOP_COUNTRIES = ['US', 'JP', 'SG', 'HK', 'KR', 'TW', 'CN'];
+  let openSnapshotSelected = new Set();
+  $('an-country-picker-btn')?.addEventListener('pointerdown', () => {
+    const panel = $('an-country-picker-panel');
+    if (panel && panel.hidden) {
+      openSnapshotSelected = new Set((ext.filters.countries || []).map(c => String(c || '').toUpperCase()));
+    }
+  });
+
   const allNodesCountryPicker = bindCountryPicker({
     rootId: 'an-country-picker',
     btnId: 'an-country-picker-btn',
@@ -848,34 +857,38 @@
           counts.set(String(item.code).toUpperCase(), Number(item.count));
         }
       }
-      const activeEntries = [...counts.entries()]
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-        .map(([code, count]) => ({ code, name: flags.countryLabel(code), count }));
 
-      const seen = new Set(counts.keys());
-      const restEntries = [];
-      for (const item of state.catalogCountries || []) {
-        const code = String(item?.code || '').toUpperCase();
-        if (code && /^[A-Z]{2}$/.test(code) && !seen.has(code)) {
-          seen.add(code);
-          restEntries.push({ code, name: flags.countryLabel(code), count: 0 });
-        }
-      }
-      for (const [rawCode, name] of ALL_FILTER_COUNTRIES) {
+      const seen = new Set();
+      const ordered = [];
+      const pushCountry = (rawCode, fallbackName = '') => {
         const code = String(rawCode || '').toUpperCase();
-        if (code && !seen.has(code)) {
-          seen.add(code);
-          restEntries.push({ code, name: name || flags.countryLabel(code), count: 0 });
-        }
-      }
-      for (const rawCode of selectedSet) {
-        const code = String(rawCode || '').toUpperCase();
-        if (code && !seen.has(code)) {
-          seen.add(code);
-          restEntries.push({ code, name: flags.countryLabel(code), count: 0 });
-        }
-      }
-      return [...activeEntries, ...restEntries];
+        if (!code || !/^[A-Z]{2}$/.test(code) || seen.has(code)) return;
+        seen.add(code);
+        ordered.push({
+          code,
+          name: flags.countryLabel(code) || fallbackName || code,
+          count: counts.get(code) || 0
+        });
+      };
+
+      // 1. 固定置顶常用 7 个国家/地区：美国、日本、新加坡、中国香港、韩国、中国台湾、中国大陆
+      for (const code of PINNED_TOP_COUNTRIES) pushCountry(code);
+
+      // 2. 其他已选中的国家/地区紧随其后（按打开面板时快照固定位置，点击勾选时不跳动）
+      for (const code of openSnapshotSelected) pushCountry(code);
+
+      // 3. 其余有节点的国家按节点数量倒序排列
+      const activeCodes = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([code]) => code);
+      for (const code of activeCodes) pushCountry(code);
+
+      // 4. 其余暂无节点的字典国家完整兜底展示
+      for (const item of state.catalogCountries || []) pushCountry(item?.code);
+      for (const [rawCode, name] of ALL_FILTER_COUNTRIES) pushCountry(rawCode, name);
+      for (const rawCode of selectedSet) pushCountry(rawCode);
+
+      return ordered;
     },
     onApply: () => {
       ext.page = 1;
