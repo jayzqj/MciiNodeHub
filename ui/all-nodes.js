@@ -655,15 +655,39 @@
     setSelected: list => { ext.filters.countries = list; },
     getCountries: selectedSet => {
       const counts = new Map();
-      const src = ext.countries.length ? ext.countries : (state.catalogCountries || []);
-      for (const item of src) {
-        if (item?.code && Number(item.count) > 0) counts.set(String(item.code).toUpperCase(), Number(item.count));
+      for (const item of ext.countries || []) {
+        if (item?.code && Number.isFinite(Number(item.count)) && Number(item.count) > 0) {
+          counts.set(String(item.code).toUpperCase(), Number(item.count));
+        }
       }
-      if (!counts.size) return ALL_FILTER_COUNTRIES.map(([code, name]) => ({ code, name, count: null }));
-      for (const code of selectedSet) if (!counts.has(code)) counts.set(code, 0);
-      return [...counts.entries()]
+      const activeEntries = [...counts.entries()]
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([code, count]) => ({ code, name: flags.countryLabel(code), count }));
+
+      const seen = new Set(counts.keys());
+      const restEntries = [];
+      for (const item of state.catalogCountries || []) {
+        const code = String(item?.code || '').toUpperCase();
+        if (code && /^[A-Z]{2}$/.test(code) && !seen.has(code)) {
+          seen.add(code);
+          restEntries.push({ code, name: flags.countryLabel(code), count: 0 });
+        }
+      }
+      for (const [rawCode, name] of ALL_FILTER_COUNTRIES) {
+        const code = String(rawCode || '').toUpperCase();
+        if (code && !seen.has(code)) {
+          seen.add(code);
+          restEntries.push({ code, name: name || flags.countryLabel(code), count: 0 });
+        }
+      }
+      for (const rawCode of selectedSet) {
+        const code = String(rawCode || '').toUpperCase();
+        if (code && !seen.has(code)) {
+          seen.add(code);
+          restEntries.push({ code, name: flags.countryLabel(code), count: 0 });
+        }
+      }
+      return [...activeEntries, ...restEntries];
     },
     onApply: () => {
       ext.page = 1;

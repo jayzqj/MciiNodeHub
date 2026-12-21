@@ -414,7 +414,25 @@
   gap: 12px;
 }
 
+/* Spacious All-Nodes Country Picker (full country names without ellipsis truncation) */
+#an-country-picker-panel {
+  width: min(840px, calc(100vw - 272px));
+  max-height: min(76vh, 540px);
+}
+#an-country-picker-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 158px), 1fr));
+  gap: 8px;
+}
+#an-country-picker-grid .country-tile {
+  padding: 7px 10px;
+  gap: 6px;
+}
+#an-country-picker-grid .country-tile-name {
+  font-size: 12.5px;
+}
+
 @media (max-width: 768px) {
+  #an-country-picker-panel { width: calc(100vw - 32px); }
   .an-toolbar { padding: 10px; }
   .an-search-box { min-width: 0; width: 100%; flex: 1 1 100%; }
   .an-ops-left,

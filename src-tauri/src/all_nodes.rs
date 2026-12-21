@@ -1646,6 +1646,130 @@ fn load_index_from_disk(root: &Path, origin_hash: &str, user_id: &str) -> Option
     ))
 }
 
+fn infer_country_from_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Exact Regional Indicator Flag Emoji pair (e.g. 🇺🇸 -> US, 🇯🇵 -> JP, 🇬🇧 -> GB)
+    let chars: Vec<char> = trimmed.chars().collect();
+    for pair in chars.windows(2) {
+        let a = pair[0] as u32;
+        let b = pair[1] as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&a) && (0x1F1E6..=0x1F1FF).contains(&b) {
+            let c1 = (b'A' + (a - 0x1F1E6) as u8) as char;
+            let c2 = (b'A' + (b - 0x1F1E6) as u8) as char;
+            let mut code = format!("{c1}{c2}");
+            if code == "UK" {
+                code = "GB".to_string();
+            }
+            if !matches!(code.as_str(), "XX" | "ZZ" | "EU" | "UN" | "AQ") {
+                return Some(code);
+            }
+        }
+    }
+
+    // 2. Chinese country / region / major hub keywords (longer phrases first)
+    const ZH_KEYWORDS: &[(&str, &str)] = &[
+        ("中国香港", "HK"), ("香港", "HK"),
+        ("中国台湾", "TW"), ("台湾", "TW"), ("台北", "TW"), ("新北", "TW"), ("桃园", "TW"), ("台中", "TW"), ("高雄", "TW"), ("彰化", "TW"),
+        ("中国澳门", "MO"), ("澳门", "MO"),
+        ("新加坡", "SG"), ("狮城", "SG"),
+        ("日本", "JP"), ("东京", "JP"), ("大阪", "JP"), ("名古屋", "JP"), ("福冈", "JP"),
+        ("美国", "US"), ("洛杉矶", "US"), ("圣何塞", "US"), ("硅谷", "US"), ("西雅图", "US"), ("纽约", "US"), ("芝加哥", "US"), ("达拉斯", "US"), ("凤凰城", "US"), ("亚特兰大", "US"), ("迈阿密", "US"), ("波特兰", "US"),
+        ("韩国", "KR"), ("首尔", "KR"), ("春川", "KR"), ("釜山", "KR"),
+        ("英国", "GB"), ("伦敦", "GB"), ("曼彻斯特", "GB"),
+        ("德国", "DE"), ("法兰克福", "DE"), ("慕尼黑", "DE"), ("柏林", "DE"),
+        ("法国", "FR"), ("巴黎", "FR"), ("马赛", "FR"),
+        ("荷兰", "NL"), ("阿姆斯特丹", "NL"),
+        ("加拿大", "CA"), ("多伦多", "CA"), ("温哥华", "CA"), ("蒙特利尔", "CA"),
+        ("澳大利亚", "AU"), ("澳洲", "AU"), ("悉尼", "AU"), ("墨尔本", "AU"),
+        ("俄罗斯", "RU"), ("莫斯科", "RU"), ("圣彼得堡", "RU"), ("伯力", "RU"), ("新西伯利亚", "RU"),
+        ("印度尼西亚", "ID"), ("印尼", "ID"), ("雅加达", "ID"),
+        ("印度", "IN"), ("孟买", "IN"), ("新德里", "IN"), ("金奈", "IN"),
+        ("土耳其", "TR"), ("伊斯坦布尔", "TR"),
+        ("泰国", "TH"), ("曼谷", "TH"),
+        ("越南", "VN"), ("河内", "VN"), ("胡志明", "VN"),
+        ("马来西亚", "MY"), ("大马", "MY"), ("吉隆坡", "MY"),
+        ("菲律宾", "PH"), ("马尼拉", "PH"),
+        ("巴西", "BR"), ("圣保罗", "BR"),
+        ("阿根廷", "AR"), ("布宜诺斯艾利斯", "AR"),
+        ("瑞士", "CH"), ("苏黎世", "CH"),
+        ("瑞典", "SE"), ("斯德哥尔摩", "SE"),
+        ("挪威", "NO"), ("奥斯陆", "NO"),
+        ("芬兰", "FI"), ("赫尔辛基", "FI"),
+        ("丹麦", "DK"), ("哥本哈根", "DK"),
+        ("爱尔兰", "IE"), ("都柏林", "IE"),
+        ("意大利", "IT"), ("米兰", "IT"), ("罗马尼亚", "RO"), ("罗马", "IT"),
+        ("西班牙", "ES"), ("马德里", "ES"),
+        ("葡萄牙", "PT"), ("里斯本", "PT"),
+        ("波兰", "PL"), ("华沙", "PL"),
+        ("乌克兰", "UA"), ("基辅", "UA"),
+        ("保加利亚", "BG"), ("立陶宛", "LT"), ("拉脱维亚", "LV"), ("爱沙尼亚", "EE"),
+        ("捷克", "CZ"), ("布拉格", "CZ"),
+        ("奥地利", "AT"), ("维也纳", "AT"),
+        ("比利时", "BE"), ("布鲁塞尔", "BE"),
+        ("卢森堡", "LU"), ("匈牙利", "HU"), ("希腊", "GR"), ("冰岛", "IS"),
+        ("塞尔维亚", "RS"), ("克罗地亚", "HR"), ("斯洛伐克", "SK"), ("斯洛文尼亚", "SI"),
+        ("摩尔多瓦", "MD"), ("北马其顿", "MK"), ("阿尔巴尼亚", "AL"), ("黑山", "ME"), ("波黑", "BA"), ("塞浦路斯", "CY"),
+        ("墨西哥", "MX"), ("智利", "CL"), ("哥伦比亚", "CO"), ("秘鲁", "PE"),
+        ("南非", "ZA"), ("约翰内斯堡", "ZA"),
+        ("阿联酋", "AE"), ("迪拜", "AE"), ("阿布扎比", "AE"),
+        ("沙特阿拉伯", "SA"), ("沙特", "SA"), ("以色列", "IL"), ("埃及", "EG"),
+        ("尼日利亚", "NG"), ("肯尼亚", "KE"), ("摩洛哥", "MA"), ("阿尔及利亚", "DZ"),
+        ("哈萨克斯坦", "KZ"), ("乌兹别克斯坦", "UZ"), ("吉尔吉斯斯坦", "KG"), ("土库曼斯坦", "TM"), ("塔吉克斯坦", "TJ"),
+        ("巴基斯坦", "PK"), ("孟加拉", "BD"), ("斯里兰卡", "LK"), ("尼泊尔", "NP"),
+        ("柬埔寨", "KH"), ("缅甸", "MM"), ("老挝", "LA"), ("文莱", "BN"), ("蒙古", "MN"),
+        ("新西兰", "NZ"), ("奥克兰", "NZ"),
+        ("伊朗", "IR"), ("伊拉克", "IQ"), ("阿塞拜疆", "AZ"), ("亚美尼亚", "AM"), ("格鲁吉亚", "GE"), ("白俄罗斯", "BY"),
+        ("卡塔尔", "QA"), ("巴林", "BH"), ("阿曼", "OM"), ("约旦", "JO"), ("黎巴嫩", "LB"),
+        ("哥斯达黎加", "CR"), ("巴拿马", "PA"), ("波多黎各", "PR"), ("厄瓜多尔", "EC"), ("委内瑞拉", "VE"),
+        ("中国大陆", "CN"),
+    ];
+    for (kw, code) in ZH_KEYWORDS {
+        if trimmed.contains(kw) {
+            return Some((*code).to_string());
+        }
+    }
+
+    // 3. Bounded uppercase 2-letter region token (e.g. "[US]", "JP-01", "HK_IEPL", "UK 02")
+    const SAFE_CODES: &[(&str, &str)] = &[
+        ("HK", "HK"), ("TW", "TW"), ("MO", "MO"), ("JP", "JP"), ("SG", "SG"),
+        ("US", "US"), ("UK", "GB"), ("GB", "GB"), ("DE", "DE"), ("FR", "FR"),
+        ("NL", "NL"), ("CA", "CA"), ("AU", "AU"), ("KR", "KR"), ("RU", "RU"),
+        ("TR", "TR"), ("TH", "TH"), ("VN", "VN"), ("MY", "MY"), ("PH", "PH"),
+        ("BR", "BR"), ("AR", "AR"), ("CH", "CH"), ("SE", "SE"), ("NO", "NO"),
+        ("FI", "FI"), ("DK", "DK"), ("IE", "IE"), ("ES", "ES"), ("PT", "PT"),
+        ("PL", "PL"), ("UA", "UA"), ("RO", "RO"), ("BG", "BG"), ("LT", "LT"),
+        ("LV", "LV"), ("EE", "EE"), ("CZ", "CZ"), ("AT", "AT"), ("BE", "BE"),
+        ("LU", "LU"), ("HU", "HU"), ("GR", "GR"), ("RS", "RS"), ("MX", "MX"),
+        ("CL", "CL"), ("ZA", "ZA"), ("AE", "AE"), ("SA", "SA"), ("IL", "IL"),
+        ("KZ", "KZ"), ("PK", "PK"), ("NZ", "NZ"), ("AL", "AL"),
+    ];
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        let prev_alpha = i > 0 && bytes[i - 1].is_ascii_alphabetic();
+        let next_alpha = i + 2 < bytes.len() && bytes[i + 2].is_ascii_alphabetic();
+        if prev_alpha || next_alpha {
+            continue;
+        }
+        let b0 = bytes[i].to_ascii_uppercase();
+        let b1 = bytes[i + 1].to_ascii_uppercase();
+        if !b0.is_ascii_uppercase() || !b1.is_ascii_uppercase() {
+            continue;
+        }
+        let token = [b0, b1];
+        let Ok(tok_str) = std::str::from_utf8(&token) else {
+            continue;
+        };
+        if let Some((_, mapped)) = SAFE_CODES.iter().find(|(k, _)| *k == tok_str) {
+            return Some((*mapped).to_string());
+        }
+    }
+    None
+}
+
 fn build_index_from_sources(
     root: &Path,
     origin_hash: &str,
@@ -1707,7 +1831,8 @@ fn build_index_from_sources(
             let catalog_country = exit_meta
                 .and_then(|e| e.country.as_deref())
                 .map(|c| c.to_ascii_uppercase())
-                .filter(|c| c.len() == 2 && !matches!(c.as_str(), "XX" | "ZZ"));
+                .filter(|c| c.len() == 2 && !matches!(c.as_str(), "XX" | "ZZ"))
+                .or_else(|| infer_country_from_name(&name));
             let catalog_quality = exit_meta.and_then(|e| e.quality.clone());
             let row_key = format!("{sid}:{}", node.id);
             let idx = rows.len();
@@ -1841,18 +1966,11 @@ fn compute_filtered_deduped<'a>(
             }
             continue;
         }
-        if let Some(c) = effective_country {
-            *country_counts.entry(c.to_string()).or_insert(0) += 1;
+        if country_set.is_empty()
+            || effective_country.is_some_and(|c| country_set.contains(c))
+        {
+            protocol_set.insert(row.protocol.clone());
         }
-        if !country_set.is_empty() {
-            let Some(c) = effective_country else {
-                continue;
-            };
-            if !country_set.contains(c) {
-                continue;
-            }
-        }
-        protocol_set.insert(row.protocol.clone());
         base_matches.push(idx);
     }
 
@@ -1912,22 +2030,9 @@ fn compute_filtered_deduped<'a>(
         preliminary_dedup_removed = 0;
     }
 
-    // Track unique exit IPs across local-passed nodes
-    let mut all_exit_ips: HashSet<String> = HashSet::new();
-    for cand in &after_prelim {
-        let row = &index.rows[cand.row_idx];
-        if let Some(local) = results.get(&row.node_id) {
-            if local.outcome == "pass" {
-                if let Some(ip) = local.exit_ip.as_deref().and_then(canonicalize_ip) {
-                    all_exit_ips.insert(ip);
-                }
-            }
-        }
-    }
-
     // Exit IP dedup (Decision 2A: keep untested, failed, and pass-without-exitIp rows!)
-    let mut pool: Vec<WorkingCandidate> = Vec::with_capacity(after_prelim.len());
-    let exit_ip_dedup_removed;
+    let mut deduped_all: Vec<WorkingCandidate> = Vec::with_capacity(after_prelim.len());
+    let mut total_exit_ip_removed = 0usize;
     if query.exit_ip_dedup {
         let mut by_ip: HashMap<String, Vec<WorkingCandidate>> = HashMap::new();
         for cand in after_prelim {
@@ -1940,10 +2045,9 @@ fn compute_filtered_deduped<'a>(
             if let Some(ip) = maybe_ip {
                 by_ip.entry(ip).or_default().push(cand);
             } else {
-                pool.push(cand);
+                deduped_all.push(cand);
             }
         }
-        let mut removed = 0usize;
         for (_ip, mut group) in by_ip {
             let group_len = group.len();
             if group_len > 1 {
@@ -1988,17 +2092,54 @@ fn compute_filtered_deduped<'a>(
                     );
                     ka.cmp(&kb)
                 });
-                removed += group_len - 1;
+                total_exit_ip_removed += group_len - 1;
             }
             let mut winner = group.into_iter().next().unwrap();
             winner.same_exit_ip_count = group_len;
-            pool.push(winner);
+            deduped_all.push(winner);
         }
-        exit_ip_dedup_removed = removed;
     } else {
-        pool = after_prelim;
-        exit_ip_dedup_removed = 0;
+        deduped_all = after_prelim;
     }
+
+    // Count countries AFTER dedup so picker numbers match actual deduplicated counts, then apply country_set filter
+    let mut pool: Vec<WorkingCandidate> = Vec::with_capacity(deduped_all.len());
+    let mut all_exit_ips: HashSet<String> = HashSet::new();
+    let mut filtered_exit_ip_removed = 0usize;
+    for cand in deduped_all {
+        let row = &index.rows[cand.row_idx];
+        let local = results.get(&row.node_id);
+        let effective_country = local
+            .and_then(|r| r.exit_country.as_deref())
+            .or(row.catalog_country.as_deref());
+        if let Some(c) = effective_country {
+            *country_counts.entry(c.to_string()).or_insert(0) += 1;
+        }
+        if !country_set.is_empty() {
+            let Some(c) = effective_country else {
+                continue;
+            };
+            if !country_set.contains(c) {
+                continue;
+            }
+        }
+        if let Some(loc) = local {
+            if loc.outcome == "pass" {
+                if let Some(ip) = loc.exit_ip.as_deref().and_then(canonicalize_ip) {
+                    all_exit_ips.insert(ip);
+                }
+            }
+        }
+        if query.exit_ip_dedup && cand.same_exit_ip_count > 1 {
+            filtered_exit_ip_removed += cand.same_exit_ip_count - 1;
+        }
+        pool.push(cand);
+    }
+    let exit_ip_dedup_removed = if country_set.is_empty() {
+        total_exit_ip_removed
+    } else {
+        filtered_exit_ip_removed
+    };
 
     // 4-item stats BEFORE 4-state statusFilter
     let mut available_count = 0usize;
@@ -2984,5 +3125,16 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.results.lock().await.dirty_since_flush, 0);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn infers_country_from_flag_emoji_zh_keywords_and_bounded_codes() {
+        assert_eq!(infer_country_from_name("🇬🇧 伦敦 01").as_deref(), Some("GB"));
+        assert_eq!(infer_country_from_name("🇺🇸 US Node").as_deref(), Some("US"));
+        assert_eq!(infer_country_from_name("专线-阿尔巴尼亚-10").as_deref(), Some("AL"));
+        assert_eq!(infer_country_from_name("罗马尼亚高速").as_deref(), Some("RO"));
+        assert_eq!(infer_country_from_name("意大利罗马").as_deref(), Some("IT"));
+        assert_eq!(infer_country_from_name("[UK]-03").as_deref(), Some("GB"));
+        assert_eq!(infer_country_from_name("SS-HTTP-Relay"), None); // Does not misclassify SS/HTTP
     }
 }
