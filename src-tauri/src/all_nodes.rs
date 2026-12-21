@@ -3214,8 +3214,12 @@ fn build_mirror_sync_info(data_dir: &Path, cfg: Option<&MirrorSyncConfig>) -> Mi
         normalize_api_origin(&origin_str)
             .ok()
             .filter(|u| !is_default_origin(u))
-            .and_then(|u| restore_mirror_admin_session(data_dir, &u))
-            .is_some()
+            .map(|u| {
+                restore_mirror_admin_session(data_dir, &u).is_some()
+                    || (!c.admin_username.as_deref().unwrap_or("").is_empty()
+                        && crate::api::restore_mirror_admin_password(data_dir, &u).is_some())
+            })
+            .unwrap_or(false)
     } else {
         false
     };
@@ -3300,6 +3304,7 @@ pub async fn mcii_mirror_sync_save(
         }) {
             if let Ok(url) = normalize_api_origin(&raw) {
                 save_mirror_admin_session(&state.data_dir, &url, None).await?;
+                crate::api::save_mirror_admin_password(&state.data_dir, &url, None).await?;
             }
         }
         update_settings(&state, |current| {
@@ -3361,6 +3366,7 @@ pub async fn mcii_mirror_sync_save(
             .ok_or_else(|| "自建服未返回管理员会话凭证".to_string())?
             .to_string();
         save_mirror_admin_session(&state.data_dir, &parsed_origin, Some(&new_token)).await?;
+        crate::api::save_mirror_admin_password(&state.data_dir, &parsed_origin, Some(pass)).await?;
         token = Some(new_token);
     }
 
@@ -3420,6 +3426,42 @@ pub async fn mcii_mirror_sync_save(
     ))
 }
 
+async fn login_mirror_admin_for_reauth(
+    state: &AppState,
+    origin: &Url,
+    username: &str,
+    password: &str,
+) -> Result<String, String> {
+    let login_url = origin
+        .join("/api/admin/login")
+        .map_err(|_| "自建服登录地址无效".to_string())?;
+    let resp = state
+        .client
+        .post(login_url)
+        .timeout(Duration::from_secs(12))
+        .json(&json!({ "username": username, "password": password }))
+        .send()
+        .await
+        .map_err(|e| format!("无法连接自建服：{e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("管理员账号或密码不正确");
+        return Err(format!("自建服自动重登失败：{msg}"));
+    }
+    let new_token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "自建服未返回管理员会话凭证".to_string())?
+        .to_string();
+    save_mirror_admin_session(&state.data_dir, origin, Some(&new_token)).await?;
+    Ok(new_token)
+}
+
 #[tauri::command]
 pub async fn mcii_mirror_sync_trigger(
     state: State<'_, AppState>,
@@ -3432,7 +3474,8 @@ pub async fn mcii_mirror_sync_trigger(
     };
     let cfg_opt = state.settings.lock().await.mirror_sync.clone();
 
-    let (target_origin, target_token, sync_token, is_explicit) =
+    let mut auto_reauth_creds: Option<(String, String)> = None;
+    let (target_origin, mut target_token, sync_token, is_explicit) =
         if let Some(cfg) = cfg_opt.filter(|c| c.enabled && c.origin.as_deref().is_some_and(|s| !s.trim().is_empty())) {
             let raw = cfg.origin.unwrap_or_default();
             let Ok(url) = normalize_api_origin(&raw) else {
@@ -3449,13 +3492,36 @@ pub async fn mcii_mirror_sync_trigger(
                     "error": "联动触发自建服失败：目标不能为官方源站"
                 }));
             }
-            let Some(tok) = restore_mirror_admin_session(&state.data_dir, &url) else {
-                return Ok(json!({
-                    "triggered": false,
-                    "authExpired": true,
-                    "origin": url.origin().ascii_serialization(),
-                    "error": "自建服管理员会话已失效，请在设置中重新登录绑定"
-                }));
+            if let (Some(u), Some(p)) = (
+                cfg.admin_username.as_deref().filter(|s| !s.is_empty()),
+                crate::api::restore_mirror_admin_password(&state.data_dir, &url),
+            ) {
+                auto_reauth_creds = Some((u.to_string(), p));
+            }
+            let tok = match restore_mirror_admin_session(&state.data_dir, &url) {
+                Some(t) => t,
+                None => {
+                    if let Some((ref u, ref p)) = auto_reauth_creds {
+                        match login_mirror_admin_for_reauth(&state, &url, u, p).await {
+                            Ok(fresh) => fresh,
+                            Err(err) => {
+                                return Ok(json!({
+                                    "triggered": false,
+                                    "authExpired": true,
+                                    "origin": url.origin().ascii_serialization(),
+                                    "error": err
+                                }));
+                            }
+                        }
+                    } else {
+                        return Ok(json!({
+                            "triggered": false,
+                            "authExpired": true,
+                            "origin": url.origin().ascii_serialization(),
+                            "error": "自建服管理员会话已失效，请在设置中重新登录绑定"
+                        }));
+                    }
+                }
             };
             (url, tok, cfg.sync_upstream_token, true)
         } else if !is_default_origin(&current_origin) {
@@ -3470,42 +3536,43 @@ pub async fn mcii_mirror_sync_trigger(
 
     let origin_str = target_origin.origin().ascii_serialization();
 
-    // Best-effort refresh of official upstream token on self-hosted server
-    if is_explicit && sync_token && is_default_origin(&current_origin) {
-        if let Some(official_tok) = current_session.as_deref() {
-            if let Ok(put_url) = target_origin.join("/api/admin/upstream-sync") {
-                let _ = state
-                    .client
-                    .put(put_url)
-                    .timeout(Duration::from_secs(10))
-                    .header(reqwest::header::AUTHORIZATION, format!("Bearer {target_token}"))
-                    .json(&json!({ "upstreamToken": official_tok }))
-                    .send()
-                    .await;
+    let send_upstream_token_and_run = |tok: &str| {
+        let state_ref = &state;
+        let target_origin_ref = &target_origin;
+        let current_origin_ref = &current_origin;
+        let current_session_ref = &current_session;
+        let tok_owned = tok.to_string();
+        async move {
+            if is_explicit && sync_token && is_default_origin(current_origin_ref) {
+                if let Some(official_tok) = current_session_ref.as_deref() {
+                    if let Ok(put_url) = target_origin_ref.join("/api/admin/upstream-sync") {
+                        let _ = state_ref
+                            .client
+                            .put(put_url)
+                            .timeout(Duration::from_secs(10))
+                            .header(reqwest::header::AUTHORIZATION, format!("Bearer {tok_owned}"))
+                            .json(&json!({ "upstreamToken": official_tok }))
+                            .send()
+                            .await;
+                    }
+                }
             }
-        }
-    }
-
-    let run_url = match target_origin.join("/api/admin/upstream-sync/run") {
-        Ok(u) => u,
-        Err(_) => {
-            return Ok(json!({
-                "triggered": false,
-                "origin": origin_str,
-                "error": "联动触发自建服失败：接口地址无效"
-            }))
+            let run_url = target_origin_ref
+                .join("/api/admin/upstream-sync/run")
+                .map_err(|_| "接口地址无效".to_string())?;
+            state_ref
+                .client
+                .post(run_url)
+                .timeout(Duration::from_secs(15))
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {tok_owned}"))
+                .json(&json!({ "force": force_val }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())
         }
     };
 
-    let resp = match state
-        .client
-        .post(run_url)
-        .timeout(Duration::from_secs(15))
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {target_token}"))
-        .json(&json!({ "force": force_val }))
-        .send()
-        .await
-    {
+    let mut resp = match send_upstream_token_and_run(&target_token).await {
         Ok(r) => r,
         Err(e) => {
             return Ok(json!({
@@ -3516,7 +3583,18 @@ pub async fn mcii_mirror_sync_trigger(
         }
     };
 
-    let status = resp.status().as_u16();
+    let mut status = resp.status().as_u16();
+    if is_explicit && (status == 401 || status == 403) {
+        if let Some((ref u, ref p)) = auto_reauth_creds {
+            if let Ok(fresh_tok) = login_mirror_admin_for_reauth(&state, &target_origin, u, p).await {
+                target_token = fresh_tok;
+                if let Ok(retry_resp) = send_upstream_token_and_run(&target_token).await {
+                    resp = retry_resp;
+                    status = resp.status().as_u16();
+                }
+            }
+        }
+    }
     if is_explicit && (status == 401 || status == 403) {
         // Only clear standalone mirror-admin-*.enc if it still matches target_token (do not wipe newly saved session)
         crate::api::clear_mirror_admin_session_if_matches(

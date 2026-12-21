@@ -503,6 +503,10 @@ pub fn mirror_admin_session_path(data_dir: &Path, origin: &Url) -> PathBuf {
     data_dir.join(format!("mirror-admin-{}.enc", origin_hash12(origin)))
 }
 
+pub fn mirror_admin_password_path(data_dir: &Path, origin: &Url) -> PathBuf {
+    data_dir.join(format!("mirror-admin-pass-{}.enc", origin_hash12(origin)))
+}
+
 fn read_standalone_mirror_session(data_dir: &Path, origin: &Url) -> Option<String> {
     let primary = mirror_admin_session_path(data_dir, origin);
     let bytes = std::fs::read(&primary).ok()?;
@@ -512,6 +516,40 @@ fn read_standalone_mirror_session(data_dir: &Path, origin: &Url) -> Option<Strin
         None
     } else {
         Some(token)
+    }
+}
+
+pub fn restore_mirror_admin_password(data_dir: &Path, origin: &Url) -> Option<String> {
+    let path = mirror_admin_password_path(data_dir, origin);
+    let bytes = std::fs::read(&path).ok()?;
+    let plain = dpapi_unprotect(&bytes).ok()?;
+    let pass = String::from_utf8(plain).ok()?;
+    if pass.is_empty() {
+        None
+    } else {
+        Some(pass)
+    }
+}
+
+pub async fn save_mirror_admin_password(
+    data_dir: &Path,
+    origin: &Url,
+    password: Option<&str>,
+) -> Result<(), String> {
+    let _guard = MIRROR_SESSION_MUTEX.lock().await;
+    let path = mirror_admin_password_path(data_dir, origin);
+    match password {
+        None => match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("清理自建服管理员凭据失败: {e}")),
+        },
+        Some(value) => {
+            let encrypted = dpapi_protect(value.as_bytes())?;
+            tokio::fs::write(path, encrypted)
+                .await
+                .map_err(|e| format!("保存自建服管理员凭据失败: {e}"))
+        }
     }
 }
 

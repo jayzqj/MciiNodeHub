@@ -2526,8 +2526,11 @@
     if (customRow) customRow.hidden = effectiveMode !== 'custom' && !locked;
     if (input) {
       input.disabled = locked;
-      if (effectiveMode === 'custom' && !input.value.trim() && info.isCustom) input.value = info.origin;
-      else if (locked) input.value = info.origin;
+      if (effectiveMode === 'custom' && !input.value.trim()) {
+        input.value = info.isCustom ? info.origin : (ext.mirrorSync.origin || '');
+      } else if (locked) {
+        input.value = info.origin;
+      }
     }
     if (applyBtn) applyBtn.hidden = locked;
     if (pill) {
@@ -2653,7 +2656,7 @@
     input.placeholder = 'https://your-domain.example.com';
     input.autocomplete = 'off';
     input.spellcheck = false;
-    input.value = info.isCustom ? info.origin : '';
+    input.value = info.isCustom ? info.origin : (ext.mirrorSync.origin || '');
     inputWrap.append(input);
 
     const syncMode = () => {
