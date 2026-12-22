@@ -2722,6 +2722,7 @@ function addPickedNodesToCompose(source, nodeIds) {
 }
 
 function openNodeDetailModal(node, sample, local, snapshot) {
+  if (window.mciiAllNodes?.openNodeDetailModal?.(node, sample, local, snapshot, { nodeIpQuality, renderWebQualityGate })) return;
   const exitVerified = flags.resolveVerifiedExit(local?.exitCountry
     ? {exitCountry:local.exitCountry,method:'desktop-egress'} : sample?.exitRegion || sample?.exit || node.exit);
   const rows = [

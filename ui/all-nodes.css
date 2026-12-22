@@ -726,3 +726,186 @@
   .an-storage-current-row,
   .an-storage-edit-row { grid-template-columns: 1fr; }
 }
+
+/* ==========================================================================
+   Enhanced Node Detail Modal (JSON & Protocol Share URI Copy)
+   ========================================================================== */
+
+.app-modal-wide:has(.an-nd-root) {
+  width: min(100%, 620px);
+  max-height: min(var(--modal-space, 90dvh), 760px);
+}
+
+.an-nd-root {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.an-nd-summary {
+  margin: 0;
+  min-width: 0;
+}
+
+.an-nd-ip-copy-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.an-nd-mono-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--success-line);
+  background: var(--success-surface);
+  color: var(--success);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: text;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.an-nd-mono-pill:hover {
+  filter: brightness(1.05);
+}
+
+.an-nd-config-panel {
+  display: grid;
+  gap: 9px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.an-nd-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.an-nd-format-seg {
+  display: inline-grid;
+  grid-template-columns: repeat(2, auto);
+  width: auto;
+  padding: 2px;
+  gap: 2px;
+}
+
+.an-nd-format-seg .seg-btn {
+  min-height: 27px;
+  padding: 2px 11px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+
+.an-nd-seg-tip-wrap {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.an-nd-seg-tip-wrap .seg-btn {
+  width: 100%;
+}
+
+.an-nd-copy-btn {
+  min-height: 27px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-weight: 550;
+  border-radius: 7px;
+  gap: 4px;
+  flex: none;
+}
+
+.an-nd-copy-btn .ui-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.an-nd-copy-btn.an-nd-copy-xs {
+  min-height: 23px;
+  padding: 1px 7px;
+  font-size: 11px;
+}
+
+.an-nd-copy-btn.is-copied {
+  border-color: var(--success-line);
+  background: var(--success-surface);
+  color: var(--success);
+}
+
+.an-nd-codebox {
+  margin: 0;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre;
+  user-select: text;
+  tab-size: 2;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.an-nd-codebox.is-uri {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.an-nd-codebox code {
+  font-family: inherit;
+  font-size: inherit;
+}
+
+.an-nd-placeholder-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--warn-line);
+  background: var(--warn-surface);
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.an-nd-placeholder-note .ui-icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+
+@media (max-width: 560px) {
+  .an-nd-summary {
+    grid-template-columns: 88px minmax(0, 1fr);
+    gap: 6px 8px;
+  }
+  .an-nd-config-head {
+    align-items: stretch;
+  }
+  .an-nd-format-seg {
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .an-nd-copy-preview-btn {
+    width: 100%;
+  }
+}

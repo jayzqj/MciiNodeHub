@@ -2905,10 +2905,654 @@
     }).catch(() => {});
   }
 
+  /* ---------------- Enhanced Node Detail Modal (JSON & Protocol Share URI Copy) ---------------- */
+
+  const ndCopyTimers = new WeakMap();
+
+  function setCopyButtonVisual(btn, iconName, text, copied = false) {
+    if (!btn) return;
+    btn.classList.toggle('is-copied', copied);
+    const nodes = [];
+    if (icons) nodes.push(icons.createIcon(iconName));
+    if (text) nodes.push(element('span', text));
+    btn.replaceChildren(...nodes);
+  }
+
+  function resetCopyButtonVisual(btn) {
+    if (!btn) return;
+    const prev = ndCopyTimers.get(btn);
+    if (prev) {
+      clearTimeout(prev);
+      ndCopyTimers.delete(btn);
+    }
+    const origLabel = btn.dataset.copyOrigLabel ?? '';
+    const origIcon = btn.dataset.copyOrigIcon || 'copy';
+    setCopyButtonVisual(btn, origIcon, origLabel, false);
+  }
+
+  function flashCopyButton(btn, copiedText = '已复制') {
+    if (!btn) return;
+    const prev = ndCopyTimers.get(btn);
+    if (prev) clearTimeout(prev);
+    const origLabel = btn.dataset.copyOrigLabel ?? '';
+    const origIcon = btn.dataset.copyOrigIcon || 'copy';
+    setCopyButtonVisual(btn, 'check', origLabel ? copiedText : '', true);
+    const timer = setTimeout(() => {
+      ndCopyTimers.delete(btn);
+      setCopyButtonVisual(btn, origIcon, origLabel, false);
+    }, 1400);
+    ndCopyTimers.set(btn, timer);
+  }
+
+  async function copyNodeText(value, label = '', triggerBtn = null) {
+    const text = String(value ?? '');
+    let ok = false;
+    if (typeof api.copy === 'function') {
+      try {
+        await api.copy(text);
+        ok = true;
+      } catch {}
+    }
+    if (!ok && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {}
+    }
+    if (!ok) {
+      message(`复制失败，请手动选中复制${label ? ' ' + label : ''}`, true);
+      return false;
+    }
+    message(`已复制${label ? ' ' + label : ''}`);
+    if (triggerBtn) flashCopyButton(triggerBtn);
+    return true;
+  }
+
+  function isPlainRecord(val) {
+    return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+  }
+
+  function formatNodeHost(server) {
+    const host = String(server || '').trim();
+    return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  }
+
+  function isPlaceholderNodeConfig(config) {
+    if (!isPlainRecord(config)) return true;
+    const server = String(config.server ?? '').trim();
+    if (!server || server === '来源已隐藏/下架') return true;
+    const rawPort = String(config.port ?? '').trim();
+    const portNum = Number(rawPort);
+    if (!rawPort || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return true;
+    return false;
+  }
+
+  function truthyNodeFlag(value) {
+    return value === true || value === 1 || value === '1' || String(value).toLowerCase() === 'true';
+  }
+
+  function firstNodeStr(value) {
+    if (Array.isArray(value)) return value.map(v => String(v || '').trim()).find(Boolean) || '';
+    return value === undefined || value === null ? '' : String(value).trim();
+  }
+
+  function nodeStringList(value) {
+    if (Array.isArray(value)) return value.map(v => String(v || '').trim()).filter(Boolean).join(',');
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  function nodeHeaderHost(headers) {
+    if (!isPlainRecord(headers)) return '';
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'host') return firstNodeStr(v);
+    }
+    return '';
+  }
+
+  function toWellFormedStr(value) {
+    const raw = String(value ?? '');
+    return typeof raw.toWellFormed === 'function'
+      ? raw.toWellFormed()
+      : raw.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  }
+
+  function safeEncodeURIComponent(value) {
+    return encodeURIComponent(toWellFormedStr(value));
+  }
+
+  function qSet(q, key, value) {
+    q.set(key, toWellFormedStr(value));
+  }
+
+  function utf8ToBase64(text) {
+    const bytes = new TextEncoder().encode(toWellFormedStr(text));
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function utf8ToBase64Url(text) {
+    return utf8ToBase64(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function normalizeBandwidthMbps(value) {
+    if (value === undefined || value === null || value === '') return '';
+    if (typeof value === 'number') {
+      return Number.isFinite(value) && value > 0 ? String(Math.max(1, Math.round(value))) : '';
+    }
+    const raw = String(value).trim();
+    if (!raw) return '';
+    const m = raw.match(/^(\d+(?:\.\d+)?)\s*([kmgt]?b(?:ps|it\/s)?|[kmgt])?$/i);
+    if (!m) return '';
+    const num = Number(m[1]);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const unit = (m[2] || 'm').toLowerCase();
+    let mbps = num;
+    if (unit.startsWith('k')) mbps = num / 1000;
+    else if (unit.startsWith('g')) mbps = num * 1000;
+    else if (unit.startsWith('t')) mbps = num * 1000000;
+    else if (unit === 'b' || unit === 'bps' || unit === 'bit/s') mbps = num / 1000000;
+    return String(Math.max(1, Math.round(mbps)));
+  }
+
+  function formatNodeProtocolLabel(type, tls = false) {
+    const raw = String(type || '').trim().toLowerCase();
+    const map = {
+      vless: 'VLESS',
+      vmess: 'VMess',
+      trojan: 'Trojan',
+      ss: 'SS',
+      shadowsocks: 'SS',
+      ssr: 'SSR',
+      shadowsocksr: 'SSR',
+      hysteria2: 'HY2',
+      hy2: 'HY2',
+      hysteria: 'Hysteria',
+      tuic: 'TUIC',
+      anytls: 'AnyTLS',
+      socks5: 'SOCKS5',
+      http: truthyNodeFlag(tls) ? 'HTTPS' : 'HTTP',
+      https: 'HTTPS',
+      wireguard: 'WireGuard',
+      snell: 'Snell'
+    };
+    return map[raw] || (raw ? raw.toUpperCase() : '协议');
+  }
+
+  function escapeSip002PluginOpt(value) {
+    return toWellFormedStr(value).replace(/([\\;=:])/g, '\\$1');
+  }
+
+  function buildSsSip002Plugin(pluginName, pluginOpts) {
+    const raw = String(pluginName || '').trim().toLowerCase();
+    if (!raw) return '';
+    const opts = isPlainRecord(pluginOpts) ? pluginOpts : {};
+    if (raw === 'obfs' || raw === 'obfs-local' || raw === 'simple-obfs') {
+      const parts = ['obfs-local'];
+      if (opts.mode) parts.push(`obfs=${escapeSip002PluginOpt(opts.mode)}`);
+      if (opts.host) parts.push(`obfs-host=${escapeSip002PluginOpt(opts.host)}`);
+      if (opts.path) parts.push(`obfs-uri=${escapeSip002PluginOpt(opts.path)}`);
+      return parts.join(';');
+    }
+    if (raw === 'v2ray-plugin') {
+      const parts = ['v2ray-plugin'];
+      if (opts.mode) parts.push(`mode=${escapeSip002PluginOpt(opts.mode)}`);
+      if (opts.host) parts.push(`host=${escapeSip002PluginOpt(opts.host)}`);
+      if (opts.path) parts.push(`path=${escapeSip002PluginOpt(opts.path)}`);
+      if (truthyNodeFlag(opts.tls)) parts.push('tls');
+      if (opts.mux === false) parts.push('mux=0');
+      return parts.join(';');
+    }
+    return null;
+  }
+
+  function appendCommonTransportParams(q, config) {
+    if (!config.network) return;
+    const net = String(config.network).trim().toLowerCase();
+    if (!net) return;
+    qSet(q, 'type', net);
+    if (net === 'ws') {
+      const ws = isPlainRecord(config['ws-opts']) ? config['ws-opts'] : {};
+      if (ws.path) qSet(q, 'path', ws.path);
+      const h = nodeHeaderHost(ws.headers);
+      if (h) qSet(q, 'host', h);
+    } else if (net === 'grpc') {
+      const sn = config['grpc-opts']?.['grpc-service-name'];
+      if (sn) qSet(q, 'serviceName', sn);
+    } else if (net === 'h2') {
+      const h2 = isPlainRecord(config['h2-opts']) ? config['h2-opts'] : {};
+      const p = firstNodeStr(h2.path);
+      const h = firstNodeStr(h2.host);
+      if (p) qSet(q, 'path', p);
+      if (h) qSet(q, 'host', h);
+    } else if (net === 'http') {
+      const ho = isPlainRecord(config['http-opts']) ? config['http-opts'] : {};
+      const p = firstNodeStr(ho.path);
+      const h = nodeHeaderHost(ho.headers);
+      if (p) qSet(q, 'path', p);
+      if (h) qSet(q, 'host', h);
+    } else if (net === 'xhttp' || net === 'splithttp') {
+      const xo = isPlainRecord(config['xhttp-opts'])
+        ? config['xhttp-opts']
+        : (isPlainRecord(config['splithttp-opts']) ? config['splithttp-opts'] : {});
+      const p = firstNodeStr(xo.path);
+      const h = firstNodeStr(xo.host) || nodeHeaderHost(xo.headers);
+      const m = firstNodeStr(xo.mode);
+      if (p) qSet(q, 'path', p);
+      if (h) qSet(q, 'host', h);
+      if (m) qSet(q, 'mode', m);
+      if (xo.extra !== undefined && xo.extra !== null && xo.extra !== '') {
+        qSet(q, 'extra', typeof xo.extra === 'string' ? xo.extra : JSON.stringify(xo.extra));
+      }
+    }
+  }
+
+  function buildNodeShareUriInner(config) {
+    if (!isPlainRecord(config) || config['dialer-proxy']) return null;
+    const rawType = String(config.type || '').trim().toLowerCase();
+    const type = rawType === 'hy2'
+      ? 'hysteria2'
+      : rawType === 'shadowsocks'
+        ? 'ss'
+        : rawType === 'shadowsocksr'
+          ? 'ssr'
+          : rawType;
+    const server = toWellFormedStr(config.server || '').trim();
+    const port = Number(config.port);
+    const name = toWellFormedStr(config.name || server || 'MCII').trim();
+    if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const hostPort = `${formatNodeHost(server)}:${port}`;
+    const hash = `#${safeEncodeURIComponent(name)}`;
+
+    if (type === 'ss') {
+      if (!config.cipher || !config.password) return null;
+      const cipherStr = toWellFormedStr(config.cipher).trim();
+      const passStr = toWellFormedStr(config.password);
+      const cred = cipherStr.toLowerCase().startsWith('2022-')
+        ? `${safeEncodeURIComponent(cipherStr)}:${safeEncodeURIComponent(passStr)}`
+        : utf8ToBase64Url(`${cipherStr}:${passStr}`);
+      if (config.plugin) {
+        const pluginSpec = buildSsSip002Plugin(config.plugin, config['plugin-opts']);
+        if (!pluginSpec) return null;
+        const q = new URLSearchParams();
+        qSet(q, 'plugin', pluginSpec);
+        return `ss://${cred}@${hostPort}/?${q.toString()}${hash}`;
+      }
+      return `ss://${cred}@${hostPort}${hash}`;
+    }
+
+    if (type === 'ssr') {
+      if (!config.cipher || !config.password || !config.protocol || !config.obfs) return null;
+      const q = new URLSearchParams();
+      if (config['obfs-param']) qSet(q, 'obfsparam', utf8ToBase64Url(config['obfs-param']));
+      if (config['protocol-param']) qSet(q, 'protoparam', utf8ToBase64Url(config['protocol-param']));
+      qSet(q, 'remarks', utf8ToBase64Url(name));
+      const core = `${formatNodeHost(server)}:${port}:${toWellFormedStr(config.protocol)}:${toWellFormedStr(config.cipher)}:${toWellFormedStr(config.obfs)}:${utf8ToBase64Url(config.password)}/?${q.toString()}`;
+      return `ssr://${utf8ToBase64Url(core)}`;
+    }
+
+    if (type === 'vmess') {
+      if (!config.uuid) return null;
+      const net = String(config.network || 'tcp').toLowerCase();
+      if (!['tcp', 'ws', 'grpc', 'h2', 'http'].includes(net)) return null;
+      const payload = {
+        v: '2',
+        ps: name,
+        add: server,
+        port: String(port),
+        id: String(config.uuid),
+        aid: String(Number(config.alterId || 0)),
+        scy: String(config.cipher || 'auto'),
+        net,
+        type: 'none',
+        tls: truthyNodeFlag(config.tls) ? 'tls' : ''
+      };
+      const sni = config.servername || config.sni;
+      if (sni) payload.sni = String(sni);
+      const alpn = nodeStringList(config.alpn);
+      if (alpn) payload.alpn = alpn;
+      if (config['client-fingerprint']) payload.fp = String(config['client-fingerprint']);
+      if (net === 'ws') {
+        const ws = isPlainRecord(config['ws-opts']) ? config['ws-opts'] : {};
+        payload.path = String(ws.path || '/');
+        const h = nodeHeaderHost(ws.headers);
+        if (h) payload.host = h;
+      } else if (net === 'grpc') {
+        payload.path = String(config['grpc-opts']?.['grpc-service-name'] || '');
+      } else if (net === 'h2') {
+        const h2 = isPlainRecord(config['h2-opts']) ? config['h2-opts'] : {};
+        const p = firstNodeStr(h2.path);
+        const h = firstNodeStr(h2.host);
+        if (p) payload.path = p;
+        if (h) payload.host = h;
+      } else if (net === 'http') {
+        const ho = isPlainRecord(config['http-opts']) ? config['http-opts'] : {};
+        const p = firstNodeStr(ho.path);
+        const h = nodeHeaderHost(ho.headers);
+        if (p) payload.path = p;
+        if (h) payload.host = h;
+      }
+      return `vmess://${utf8ToBase64(JSON.stringify(payload))}`;
+    }
+
+    if (type === 'hysteria') {
+      const q = new URLSearchParams();
+      if (config.protocol) qSet(q, 'protocol', config.protocol);
+      const rawAuth = config['auth-str'] ?? config.auth_str ?? config.auth;
+      const auth = rawAuth !== undefined && rawAuth !== null ? toWellFormedStr(rawAuth) : '';
+      if (auth !== '') qSet(q, 'auth', auth);
+      const peer = firstNodeStr(config.sni || config.servername);
+      if (peer) qSet(q, 'peer', peer);
+      if (truthyNodeFlag(config['skip-cert-verify'])) qSet(q, 'insecure', '1');
+      const upMbps = normalizeBandwidthMbps(config.up ?? config['up-speed']);
+      const downMbps = normalizeBandwidthMbps(config.down ?? config['down-speed']);
+      if (upMbps) qSet(q, 'upmbps', upMbps);
+      if (downMbps) qSet(q, 'downmbps', downMbps);
+      const alpn = nodeStringList(config.alpn);
+      if (alpn) qSet(q, 'alpn', alpn);
+      const obfsRaw = config.obfs !== undefined && config.obfs !== null ? toWellFormedStr(config.obfs) : '';
+      const obfsPwd = config['obfs-password'] !== undefined && config['obfs-password'] !== null
+        ? toWellFormedStr(config['obfs-password'])
+        : '';
+      if (obfsPwd !== '') {
+        qSet(q, 'obfs', firstNodeStr(config.obfs) || 'xplus');
+        qSet(q, 'obfsParam', obfsPwd);
+      } else if (obfsRaw !== '') {
+        qSet(q, 'obfs', 'xplus');
+        qSet(q, 'obfsParam', obfsRaw);
+      }
+      const qs = q.toString();
+      return `hysteria://${hostPort}${qs ? `?${qs}` : ''}${hash}`;
+    }
+
+    if (type === 'vless' || type === 'trojan' || type === 'hysteria2' || type === 'tuic' || type === 'anytls') {
+      const q = new URLSearchParams();
+      let userInfo = '';
+      if (type === 'vless') {
+        if (!config.uuid) return null;
+        userInfo = safeEncodeURIComponent(config.uuid);
+        const enc = firstNodeStr(config.encryption);
+        if (enc && enc.toLowerCase() !== 'none') qSet(q, 'encryption', enc);
+        if (config.flow) qSet(q, 'flow', config.flow);
+        if (config['reality-opts']?.['public-key']) {
+          qSet(q, 'security', 'reality');
+          qSet(q, 'pbk', config['reality-opts']['public-key']);
+          if (config['reality-opts']['short-id']) qSet(q, 'sid', config['reality-opts']['short-id']);
+          if (config['reality-opts']['spider-x']) qSet(q, 'spx', config['reality-opts']['spider-x']);
+        } else if (truthyNodeFlag(config.tls)) {
+          qSet(q, 'security', 'tls');
+        } else {
+          qSet(q, 'security', 'none');
+        }
+      } else if (type === 'tuic') {
+        if (!config.uuid) return null;
+        userInfo = config.password
+          ? `${safeEncodeURIComponent(config.uuid)}:${safeEncodeURIComponent(config.password)}`
+          : safeEncodeURIComponent(config.uuid);
+        if (config['congestion-controller']) qSet(q, 'congestion_control', config['congestion-controller']);
+        if (config['udp-relay-mode']) qSet(q, 'udp_relay_mode', config['udp-relay-mode']);
+        if (truthyNodeFlag(config['disable-sni'])) qSet(q, 'disable_sni', '1');
+      } else {
+        if (!config.password) return null;
+        userInfo = safeEncodeURIComponent(config.password);
+        if (type === 'hysteria2') {
+          if (config.obfs) qSet(q, 'obfs', config.obfs);
+          if (config['obfs-password']) qSet(q, 'obfs-password', config['obfs-password']);
+          if (config.fingerprint) qSet(q, 'pinSHA256', config.fingerprint);
+        }
+      }
+
+      const sni = config.servername || config.sni;
+      if (sni) qSet(q, 'sni', sni);
+      const alpn = nodeStringList(config.alpn);
+      if (alpn) qSet(q, 'alpn', alpn);
+      if (config['client-fingerprint']) qSet(q, 'fp', config['client-fingerprint']);
+      if (truthyNodeFlag(config['skip-cert-verify'])) {
+        qSet(q, type === 'hysteria2' || type === 'tuic' || type === 'anytls' ? 'insecure' : 'allowInsecure', '1');
+      }
+      appendCommonTransportParams(q, config);
+      const scheme = type === 'hysteria2' ? 'hy2' : type;
+      const qs = q.toString();
+      return `${scheme}://${userInfo}@${hostPort}${qs ? `?${qs}` : ''}${hash}`;
+    }
+
+    if (type === 'http' || type === 'https' || type === 'socks5') {
+      const scheme = type === 'http' && truthyNodeFlag(config.tls) ? 'https' : type;
+      const user = config.username ? safeEncodeURIComponent(config.username) : '';
+      const pass = config.password ? safeEncodeURIComponent(config.password) : '';
+      const auth = user || pass ? `${user}:${pass}@` : '';
+      return `${scheme}://${auth}${hostPort}${hash}`;
+    }
+
+    return null;
+  }
+
+  function buildNodeShareUri(config) {
+    try {
+      return buildNodeShareUriInner(config);
+    } catch {
+      return null;
+    }
+  }
+
+  function makeCompactCopyBtn(text = '复制', ariaLabel = '复制') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quiet an-nd-copy-btn';
+    btn.dataset.copyOrigLabel = text;
+    btn.dataset.copyOrigIcon = 'copy';
+    btn.setAttribute('aria-label', ariaLabel);
+    setCopyButtonVisual(btn, 'copy', text, false);
+    return btn;
+  }
+
+  function openEnhancedNodeDetailModal(node, sample, local, snapshot, helpers = {}) {
+    const config = isPlainRecord(node?.config) ? node.config : {};
+    const isPlaceholder = isPlaceholderNodeConfig(config);
+    const root = element('div', null, 'an-nd-root');
+
+    /* --- Top Half: Compact Original Summary (dl.kv-grid) --- */
+    const exitVerified = flags.resolveVerifiedExit(local?.exitCountry
+      ? { exitCountry: local.exitCountry, method: 'desktop-egress' }
+      : sample?.exitRegion || sample?.exit || node?.exit);
+
+    const serverDisplay = isPlaceholder
+      ? `${config.server || '—'}${config.port !== undefined && config.port !== '' ? ':' + config.port : ''}`
+      : `${formatNodeHost(config.server)}:${config.port}`;
+
+    const dl = document.createElement('dl');
+    dl.className = 'kv-grid an-nd-summary';
+    const appendKv = (key, valNodeOrText) => {
+      dl.append(element('dt', key));
+      const dd = element('dd');
+      if (typeof valNodeOrText === 'string') dd.textContent = valNodeOrText;
+      else if (valNodeOrText) dd.append(valNodeOrText);
+      dl.append(dd);
+    };
+
+    appendKv('节点名称', String(config.name || '—'));
+    appendKv('传输协议', `${String(config.type || '').toUpperCase() || '—'}${config.network ? ' / ' + config.network : ''}`);
+    appendKv('服务器地址', serverDisplay);
+    appendKv(
+      '实测出口',
+      exitVerified
+        ? `${exitVerified.name} (${exitVerified.code})${exitVerified.verifiedAt ? ' · ' + time(exitVerified.verifiedAt) : ''}`
+        : '出口地区未知'
+    );
+
+    if (!api.isWeb && local?.exitIp) {
+      const ipWrap = element('div', null, 'an-nd-ip-copy-wrap');
+      const ipCode = element('code', local.exitIp, 'an-nd-mono-pill');
+      const ipCopyBtn = makeCompactCopyBtn('复制', `复制实测出口 IP ${local.exitIp}`);
+      ipCopyBtn.classList.add('an-nd-copy-xs');
+      const doCopyIp = () => void copyNodeText(local.exitIp, '实测出口 IP', ipCopyBtn);
+      ipCopyBtn.onclick = doCopyIp;
+      ipCode.onclick = () => {
+        if (window.getSelection()?.toString()) return;
+        doCopyIp();
+      };
+      ipCode.dataset.tip = '点击复制实测出口 IP';
+      ipWrap.append(ipCode, ipCopyBtn);
+      appendKv('实测出口 IP', ipWrap);
+    }
+
+    appendKv('提供者自测', sample?.provider ? latencyLabel(sample.provider) : '未测');
+    if (sample?.providerRetest) {
+      appendKv('提供者复测', latencyLabel(sample.providerRetest));
+    }
+    appendKv(
+      '用户均值',
+      sample?.usage
+        ? `${sample.usage.delay === null ? '无延迟记录' : sample.usage.delay + ' ms'} · ${sample.usage.passed} / ${sample.usage.total} 可用`
+        : '暂无'
+    );
+    if (!api.isWeb) {
+      appendKv('我的测速', latencyLabel(local));
+    }
+
+    const qualityCell = element('dd');
+    if (api.isWeb) {
+      if (typeof helpers.renderWebQualityGate === 'function') {
+        qualityCell.append(helpers.renderWebQualityGate());
+      } else {
+        qualityCell.textContent = '桌面客户端可查看';
+      }
+    } else {
+      const qualityData = typeof helpers.nodeIpQuality === 'function'
+        ? helpers.nodeIpQuality(local, sample?.exitRegion)
+        : (local?.ipQuality ?? sample?.exitRegion?.quality);
+      qualityCell.append(renderQualityBadges(qualityData));
+    }
+    dl.append(element('dt', '出口质量'), qualityCell);
+    root.append(dl);
+
+    /* --- Bottom Half: JSON & Protocol Share URI Panel --- */
+    const configPanel = element('section', null, 'an-nd-config-panel');
+    let buttons;
+
+    if (isPlaceholder) {
+      const notice = element('div', null, 'an-nd-placeholder-note');
+      if (icons) notice.append(icons.createIcon('info'));
+      notice.append(element('span', '该来源已隐藏或下架，暂无完整节点配置'));
+      configPanel.append(notice);
+      buttons = [{ label: '关闭', cls: 'primary', value: true }];
+    } else {
+      const jsonText = JSON.stringify(config, null, 2);
+      const shareUri = buildNodeShareUri(config);
+      const protoLabel = formatNodeProtocolLabel(config.type, config.tls);
+      const uriTabLabel = `${protoLabel} 链接`;
+
+      const formats = {
+        json: { key: 'json', label: 'JSON 格式', text: jsonText, isUri: false },
+        uri: { key: 'uri', label: uriTabLabel, text: shareUri || '', isUri: true }
+      };
+
+      let activeFormat = 'json';
+
+      const head = element('div', null, 'an-nd-config-head');
+      const seg = element('div', null, 'segmented an-nd-format-seg');
+      seg.setAttribute('role', 'tablist');
+      seg.setAttribute('aria-label', '节点配置格式');
+
+      const copyPreviewBtn = makeCompactCopyBtn('复制当前预览', '复制当前预览内容');
+      copyPreviewBtn.classList.add('an-nd-copy-preview-btn');
+
+      const pre = element('pre', null, 'an-nd-codebox');
+      const codeEl = element('code', '');
+      pre.append(codeEl);
+
+      const tabButtons = new Map();
+      const applyFormat = (fmtKey, { resetCopyBtn = true } = {}) => {
+        if (fmtKey === 'uri' && !shareUri) return;
+        activeFormat = fmtKey;
+        const spec = formats[fmtKey];
+        for (const [k, btn] of tabButtons.entries()) {
+          const active = k === fmtKey;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-selected', String(active));
+        }
+        codeEl.textContent = spec.text;
+        pre.classList.toggle('is-uri', Boolean(spec.isUri));
+        pre.scrollTop = 0;
+        pre.scrollLeft = 0;
+        if (resetCopyBtn) resetCopyButtonVisual(copyPreviewBtn);
+      };
+
+      for (const fmtKey of ['json', 'uri']) {
+        const spec = formats[fmtKey];
+        const tabBtn = document.createElement('button');
+        tabBtn.type = 'button';
+        tabBtn.className = 'seg-btn';
+        tabBtn.dataset.ndFormat = fmtKey;
+        tabBtn.setAttribute('role', 'tab');
+        tabBtn.setAttribute('aria-selected', String(fmtKey === activeFormat));
+        tabBtn.textContent = spec.label;
+        if (fmtKey === 'uri' && !shareUri) {
+          const disabledTip = '该协议暂不支持单条链接格式，请复制 JSON 格式';
+          tabBtn.disabled = true;
+          tabBtn.dataset.tip = disabledTip;
+          const tipWrap = element('span', null, 'an-nd-seg-tip-wrap');
+          tipWrap.dataset.tip = disabledTip;
+          tipWrap.append(tabBtn);
+          seg.append(tipWrap);
+        } else {
+          tabBtn.onclick = () => applyFormat(fmtKey);
+          seg.append(tabBtn);
+        }
+        tabButtons.set(fmtKey, tabBtn);
+      }
+
+      copyPreviewBtn.onclick = () => {
+        const spec = formats[activeFormat];
+        void copyNodeText(spec.text, spec.label, copyPreviewBtn);
+      };
+
+      head.append(seg, copyPreviewBtn);
+      configPanel.append(head, pre);
+      applyFormat('json');
+
+      buttons = [
+        ...(shareUri
+          ? [{
+              label: `复制 ${protoLabel} 链接`,
+              cls: 'quiet',
+              onClick: () => {
+                applyFormat('uri', { resetCopyBtn: false });
+                void copyNodeText(shareUri, uriTabLabel, copyPreviewBtn);
+                return false;
+              }
+            }]
+          : []),
+        {
+          label: '复制 JSON',
+          cls: 'primary',
+          onClick: () => {
+            applyFormat('json', { resetCopyBtn: false });
+            void copyNodeText(jsonText, 'JSON 格式', copyPreviewBtn);
+            return false;
+          }
+        },
+        { label: '关闭', cls: 'quiet', value: true }
+      ];
+    }
+
+    root.append(configPanel);
+
+    void openModal({
+      title: '节点详情',
+      wide: true,
+      bodyNodes: [root],
+      buttons
+    });
+    return true;
+  }
+
   /* ---------------- Public Plugin Hooks for ui/app.js ---------------- */
 
   window.mciiAllNodes = {
     scopeCachePrefix,
+    openNodeDetailModal: openEnhancedNodeDetailModal,
+    buildNodeShareUri,
     onReset: resetExtState,
 
     beforeUserInit: async () => {
