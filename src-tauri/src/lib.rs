@@ -1074,13 +1074,18 @@ async fn resolve_mihomo_cdn_base(state: &AppState) -> Option<String> {
     if let Some(cached) = state.mihomo_cdn_base.lock().await.clone() {
         return Some(cached);
     }
-    let endpoint = state.effective_origin().join("/api/client/release").ok()?;
-    let resp = tokio::time::timeout(
+    let eff = state.effective_origin();
+    let endpoint = eff.join("/api/client/release").ok()?;
+    let resp = crate::api::send_http_smart(
+        state,
+        Method::GET,
+        &endpoint,
+        reqwest::header::HeaderMap::new(),
+        None,
         std::time::Duration::from_secs(3),
-        state.client.get(endpoint).send(),
+        !crate::api::is_default_origin(&eff),
     )
     .await
-    .ok()?
     .ok()?;
     if !resp.status().is_success() {
         return None;

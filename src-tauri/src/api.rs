@@ -283,6 +283,28 @@ mod settings_tests {
     }
 
     #[test]
+    fn parses_windows_proxy_server_variants_correctly() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:10809").as_deref(),
+            Some("http://127.0.0.1:10809")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7897;socks=127.0.0.1:7898").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:7898;http=127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(parse_windows_proxy_server("   "), None);
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:7898"), None);
+    }
+
+    #[test]
     fn save_mirror_admin_session_ignores_not_found_on_clear() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -422,6 +444,222 @@ pub fn build_http_client() -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
+}
+
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalize_endpoint = |ep: &str| -> Option<String> {
+        let e = ep.trim().trim_end_matches('/');
+        if e.is_empty() {
+            return None;
+        }
+        let candidate = if e.starts_with("http://") || e.starts_with("https://") {
+            e.to_string()
+        } else if e.contains("://") {
+            return None;
+        } else {
+            format!("http://{e}")
+        }
+        ;
+        let parsed = Url::parse(&candidate).ok()?;
+        if parsed.host_str().is_some() && parsed.port_or_known_default().is_some() {
+            Some(candidate)
+        } else {
+            None
+        }
+    };
+
+    if !trimmed.contains('=') && !trimmed.contains(';') {
+        return normalize_endpoint(trimmed);
+    }
+
+    let mut https_ep = None;
+    let mut http_ep = None;
+    let mut bare_ep = None;
+    for part in trimmed.split(';') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((scheme, val)) = p.split_once('=') {
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "https" if https_ep.is_none() => https_ep = normalize_endpoint(val),
+                "http" if http_ep.is_none() => http_ep = normalize_endpoint(val),
+                _ => {}
+            }
+        } else if bare_ep.is_none() {
+            bare_ep = normalize_endpoint(p);
+        }
+    }
+    https_ep.or(http_ep).or(bare_ep)
+}
+
+#[cfg(windows)]
+fn read_windows_registry_proxy() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_DWORD, REG_SZ,
+    };
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) != 0 {
+            return None;
+        }
+        let mut val_type = 0u32;
+        let mut enable = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        let ok_enable = RegQueryValueExW(
+            hkey,
+            to_wide("ProxyEnable").as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            &mut enable as *mut _ as *mut u8,
+            &mut len,
+        ) == 0
+            && val_type == REG_DWORD
+            && enable != 0;
+        if !ok_enable {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let name_w = to_wide("ProxyServer");
+        let mut str_type = 0u32;
+        let mut byte_len = 0u32;
+        if RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut str_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        ) != 0
+            || str_type != REG_SZ
+            || byte_len < 2
+            || byte_len > 4096
+        {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+        let res = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut str_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        );
+        RegCloseKey(hkey);
+        if res != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..end]);
+        parse_windows_proxy_server(&raw)
+    }
+}
+
+#[cfg(not(windows))]
+fn read_windows_registry_proxy() -> Option<String> {
+    None
+}
+
+fn current_system_proxy_url() -> Option<String> {
+    if let Some(win_proxy) = read_windows_registry_proxy() {
+        return Some(win_proxy);
+    }
+    for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(parsed) = parse_windows_proxy_server(&val) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+static SYS_PROXY_CLIENT_CACHE: std::sync::Mutex<Option<(String, reqwest::Client)>> =
+    std::sync::Mutex::new(None);
+
+fn get_or_build_system_proxy_client() -> Option<reqwest::Client> {
+    let proxy_url = current_system_proxy_url()?;
+    if let Ok(guard) = SYS_PROXY_CLIENT_CACHE.lock() {
+        if let Some((cached_url, client)) = guard.as_ref() {
+            if cached_url == &proxy_url {
+                return Some(client.clone());
+            }
+        }
+    }
+    let proxy = reqwest::Proxy::all(&proxy_url).ok()?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .ok()?;
+    if let Ok(mut guard) = SYS_PROXY_CLIENT_CACHE.lock() {
+        *guard = Some((proxy_url, client.clone()));
+    }
+    Some(client)
+}
+
+fn is_loopback_target(url: &Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
+}
+
+pub async fn send_http_smart(
+    state: &AppState,
+    method: reqwest::Method,
+    url: &Url,
+    headers: HeaderMap,
+    body: Option<&Value>,
+    timeout: Duration,
+    prefer_sys_proxy: bool,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let build_req = |client: &reqwest::Client| {
+        let mut r = client
+            .request(method.clone(), url.clone())
+            .headers(headers.clone())
+            .timeout(timeout);
+        if let Some(payload) = body {
+            r = r.json(payload);
+        }
+        r
+    };
+
+    if is_loopback_target(url) {
+        return build_req(&state.client).send().await;
+    }
+
+    let proxy_client_opt = get_or_build_system_proxy_client();
+    if prefer_sys_proxy {
+        if let Some(proxy_client) = proxy_client_opt {
+            match build_req(&proxy_client).send().await {
+                Ok(resp) => return Ok(resp),
+                Err(_) => return build_req(&state.client).send().await,
+            }
+        }
+        build_req(&state.client).send().await
+    } else {
+        match build_req(&state.client).send().await {
+            Ok(resp) => Ok(resp),
+            Err(primary_err) => {
+                if let Some(proxy_client) = proxy_client_opt {
+                    if let Ok(resp) = build_req(&proxy_client).send().await {
+                        return Ok(resp);
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -774,11 +1012,18 @@ pub async fn api_request_checked(
         }
     }
 
-    let mut req = state.client.request(method, url).headers(headers);
-    if let Some(payload) = body {
-        req = req.json(payload);
-    }
-    let response = req.send().await.map_err(|e| {
+    let prefer_proxy = !is_default_origin(&origin);
+    let response = send_http_smart(
+        state,
+        method,
+        &url,
+        headers,
+        body,
+        Duration::from_secs(25),
+        prefer_proxy,
+    )
+    .await
+    .map_err(|e| {
         let msg = if e.is_connect() {
             format!("无法连接服务端（{}），请确认服务端已启动且地址可达", origin)
         } else if e.is_timeout() {

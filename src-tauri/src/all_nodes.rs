@@ -3343,14 +3343,17 @@ pub async fn mcii_mirror_sync_save(
         let login_url = parsed_origin
             .join("/api/admin/login")
             .map_err(|_| "自建服登录地址无效".to_string())?;
-        let resp = state
-            .client
-            .post(login_url)
-            .timeout(Duration::from_secs(12))
-            .json(&json!({ "username": user, "password": pass }))
-            .send()
-            .await
-            .map_err(|e| format!("无法连接自建服（{origin_str}）：{e}"))?;
+        let resp = crate::api::send_http_smart(
+            &state,
+            Method::POST,
+            &login_url,
+            reqwest::header::HeaderMap::new(),
+            Some(&json!({ "username": user, "password": pass })),
+            Duration::from_secs(12),
+            true,
+        )
+        .await
+        .map_err(|e| format!("无法连接自建服（{origin_str}）：{e}"))?;
         let status = resp.status().as_u16();
         let body = resp.json::<Value>().await.unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
@@ -3378,14 +3381,21 @@ pub async fn mcii_mirror_sync_save(
         let check_url = parsed_origin
             .join("/api/admin/upstream-sync")
             .map_err(|_| "自建服同步接口地址无效".to_string())?;
-        let resp = state
-            .client
-            .get(check_url)
-            .timeout(Duration::from_secs(12))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"))
-            .send()
-            .await
-            .map_err(|e| format!("校验自建服源站同步接口失败：{e}"))?;
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")) {
+            hdrs.insert(reqwest::header::AUTHORIZATION, val);
+        }
+        let resp = crate::api::send_http_smart(
+            &state,
+            Method::GET,
+            &check_url,
+            hdrs,
+            None,
+            Duration::from_secs(12),
+            true,
+        )
+        .await
+        .map_err(|e| format!("校验自建服源站同步接口失败：{e}"))?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
             return Err("自建服管理员会话无权访问源站同步接口，请重新登录管理员账号".to_string());
@@ -3436,14 +3446,17 @@ async fn login_mirror_admin_for_reauth(
     let login_url = origin
         .join("/api/admin/login")
         .map_err(|_| "自建服登录地址无效".to_string())?;
-    let resp = state
-        .client
-        .post(login_url)
-        .timeout(Duration::from_secs(12))
-        .json(&json!({ "username": username, "password": password }))
-        .send()
-        .await
-        .map_err(|e| format!("无法连接自建服：{e}"))?;
+    let resp = crate::api::send_http_smart(
+        state,
+        Method::POST,
+        &login_url,
+        reqwest::header::HeaderMap::new(),
+        Some(&json!({ "username": username, "password": password })),
+        Duration::from_secs(12),
+        true,
+    )
+    .await
+    .map_err(|e| format!("无法连接自建服：{e}"))?;
     let status = resp.status().as_u16();
     let body = resp.json::<Value>().await.unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
@@ -3544,32 +3557,40 @@ pub async fn mcii_mirror_sync_trigger(
         let current_session_ref = &current_session;
         let tok_owned = tok.to_string();
         async move {
+            let mut hdrs = reqwest::header::HeaderMap::new();
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok_owned}")) {
+                hdrs.insert(reqwest::header::AUTHORIZATION, val);
+            }
             if is_explicit && sync_token && is_default_origin(current_origin_ref) {
                 if let Some(official_tok) = current_session_ref.as_deref() {
                     if let Ok(put_url) = target_origin_ref.join("/api/admin/upstream-sync") {
-                        let _ = state_ref
-                            .client
-                            .put(put_url)
-                            .timeout(Duration::from_secs(10))
-                            .header(reqwest::header::AUTHORIZATION, format!("Bearer {tok_owned}"))
-                            .json(&json!({ "upstreamToken": official_tok }))
-                            .send()
-                            .await;
+                        let _ = crate::api::send_http_smart(
+                            state_ref,
+                            Method::PUT,
+                            &put_url,
+                            hdrs.clone(),
+                            Some(&json!({ "upstreamToken": official_tok })),
+                            Duration::from_secs(10),
+                            true,
+                        )
+                        .await;
                     }
                 }
             }
             let run_url = target_origin_ref
                 .join("/api/admin/upstream-sync/run")
                 .map_err(|_| "接口地址无效".to_string())?;
-            state_ref
-                .client
-                .post(run_url)
-                .timeout(Duration::from_secs(15))
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {tok_owned}"))
-                .json(&json!({ "force": force_val }))
-                .send()
-                .await
-                .map_err(|e| e.to_string())
+            crate::api::send_http_smart(
+                state_ref,
+                Method::POST,
+                &run_url,
+                hdrs,
+                Some(&json!({ "force": force_val })),
+                Duration::from_secs(15),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())
         }
     };
 
