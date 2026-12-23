@@ -22,6 +22,12 @@
   const $ = id => document.getElementById(id);
   const DEFAULT_API_ORIGIN = 'https://proxy.mcii.cc';
   const PACKED_SUB_MAP_PREFIX = 'mcii:packedPrivateSubMap:v1:';
+  const EXIT_IP_KEEP_OPTIONS = [
+    ['1', '仅留 1 个'],
+    ['2', '保留 Top-2'],
+    ['3', '保留 Top-3'],
+    ['all', '全部不同入口']
+  ];
 
   const ext = {
     maxCompositionSources: 30,
@@ -61,6 +67,7 @@
       q: '',
       preliminaryDedup: true,
       exitIpDedup: false,
+      exitIpKeep: '1',
       statusFilter: 'all',
       sort: 'delay_asc'
     },
@@ -130,7 +137,7 @@
     }
   }
 
-  function createAnSelect({ id, options, value = '', onChange }) {
+  function createAnSelect({ id, options, value = '', ariaLabel = '', onChange }) {
     const wrap = element('div', null, 'custom-select-wrap compact-select');
     wrap.id = id;
     let current = String(value);
@@ -146,11 +153,13 @@
 
     const menu = element('div', null, 'custom-select-menu');
     menu.setAttribute('role', 'listbox');
+    if (ariaLabel) menu.setAttribute('aria-label', ariaLabel);
     menu.hidden = true;
 
     const renderOptions = () => {
       const found = opts.find(([v]) => v === current) || opts[0];
       labelSpan.textContent = found ? found[1] : '请选择';
+      if (ariaLabel) trigger.setAttribute('aria-label', `${ariaLabel}，${labelSpan.textContent}`);
       menu.replaceChildren();
       for (const [optVal, optLabel] of opts) {
         const item = document.createElement('button');
@@ -202,6 +211,7 @@
 
   let protocolSelect = null;
   let sortSelect = null;
+  let exitIpKeepSelect = null;
 
   function mountAllDom() {
     // 1. Sidebar Nav Entry (Desktop only)
@@ -466,15 +476,32 @@
       prelimBadge.hidden = true;
       prelimBtn.append(prelimBadge);
 
+      const exitIpGroup = element('div', null, 'an-dedup-group');
+      const exitIpRule = '每个出口 IP 按「入口网段或主域名 + 协议」去重，优先保留延迟低的节点';
       const exitIpBtn = makeBtn({
         id: 'an-exitip-dedup-btn', cls: 'quiet compact-btn toggle-chip an-exitip-chip', icon: 'target', text: '出口 IP 去重',
-        tip: '对本机实测可用节点按真实出口 IP 去重，每组仅保留延迟最低最优节点；未测节点仍保留', attrs: { 'aria-pressed': 'false' }
+        tip: '仅对本机实测可用且出口 IP 有效的节点去重', tipSub: exitIpRule, attrs: { 'aria-pressed': 'false' }
       });
       const exitIpBadge = element('span', '', 'an-dedup-badge');
       exitIpBadge.id = 'an-exitip-dedup-badge';
       exitIpBadge.hidden = true;
       exitIpBtn.append(exitIpBadge);
-      dedupGrp.append(prelimBtn, exitIpBtn);
+      exitIpKeepSelect = createAnSelect({
+        id: 'an-exitip-keep',
+        ariaLabel: '每个出口 IP 保留的入口数',
+        options: EXIT_IP_KEEP_OPTIONS,
+        value: ext.filters.exitIpKeep,
+        onChange: val => {
+          ext.filters.exitIpKeep = val;
+          ext.page = 1;
+          void loadAllNodesQuery();
+        }
+      });
+      exitIpKeepSelect.wrap.hidden = !ext.filters.exitIpDedup;
+      exitIpKeepSelect.trigger.dataset.tip = exitIpRule;
+      exitIpKeepSelect.trigger.dataset.tipSub = '网段取 IPv4 /24 或 IPv6 /48，域名取可注册域名';
+      exitIpGroup.append(exitIpBtn, exitIpKeepSelect.wrap);
+      dedupGrp.append(prelimBtn, exitIpGroup);
 
       const statusSeg = element('div', null, 'segmented an-status-seg');
       statusSeg.id = 'an-status-seg';
@@ -592,7 +619,7 @@
     if (rmFailed && !$('dedup-compose-exitip')) {
       const dedupBtn = makeBtn({
         id: 'dedup-compose-exitip', cls: 'quiet compact-btn', text: '按出口 IP 去重',
-        tip: '按本机实测出口 IP 保留延迟最低最优节点', hidden: true
+        tip: '手动去重后，每个实测出口 IP 仅保留 1 个延迟最低的节点', hidden: true
       });
       rmFailed.insertAdjacentElement('beforebegin', dedupBtn);
     }
@@ -1131,6 +1158,11 @@
 
   /* ---------------- All-Nodes Query, Render, Sync, Test & Pick ---------------- */
 
+  function exitIpKeepValue() {
+    const keep = ext.filters.exitIpKeep;
+    return EXIT_IP_KEEP_OPTIONS.some(([value]) => value === keep) ? keep : '1';
+  }
+
   function allNodesQueryPayload(overrides = {}) {
     const f = ext.filters;
     return {
@@ -1142,6 +1174,7 @@
       q: f.q.trim(),
       preliminaryDedup: Boolean(f.preliminaryDedup),
       exitIpDedup: Boolean(f.exitIpDedup),
+      exitIpKeep: exitIpKeepValue(),
       statusFilter: f.statusFilter || 'all',
       sort: f.sort || 'delay_asc',
       page: ext.page || 1,
@@ -1185,6 +1218,15 @@
     }
 
     if ($('an-exitip-dedup-btn')) $('an-exitip-dedup-btn').setAttribute('aria-pressed', String(Boolean(f.exitIpDedup)));
+    if (exitIpKeepSelect) {
+      const keep = exitIpKeepValue();
+      exitIpKeepSelect.wrap.hidden = !f.exitIpDedup;
+      if (exitIpKeepSelect.getValue() !== keep) exitIpKeepSelect.setValue(keep);
+      if (!f.exitIpDedup) {
+        exitIpKeepSelect.menu.hidden = true;
+        exitIpKeepSelect.trigger.setAttribute('aria-expanded', 'false');
+      }
+    }
     const ipBadge = $('an-exitip-dedup-badge');
     if (ipBadge) {
       const rm = Number(st.exitIpDedupRemoved || 0);
@@ -1312,7 +1354,7 @@
         : '当前筛选条件下没有匹配的节点。';
       emptyBox.append(element('p', hint));
       if (ext.filters.statusFilter !== 'all' || ext.filters.q || ext.filters.countries.length || ext.filters.protocol || ext.filters.provider || ext.filters.favorites || ext.filters.exclusive) {
-        emptyBox.append(button('重置筛选条件', () => {
+        const resetBtn = button('重置筛选条件', () => {
           ext.filters.countries = [];
           ext.filters.provider = '';
           ext.filters.providerLabel = '';
@@ -1320,15 +1362,19 @@
           ext.filters.exclusive = false;
           ext.filters.protocol = '';
           ext.filters.q = '';
+          ext.filters.exitIpKeep = '1';
           ext.filters.statusFilter = 'all';
           ext.page = 1;
           if ($('an-search')) $('an-search').value = '';
           if ($('an-provider-picker-label')) $('an-provider-picker-label').textContent = '提供者：全部';
           protocolSelect?.setValue('');
+          syncAllNodesFilterUi();
           allNodesCountryPicker.updateLabel();
           allNodesCountryPicker.renderGrid();
           void loadAllNodesQuery();
-        }, 'quiet compact-btn'));
+        });
+        resetBtn.classList.add('compact-btn');
+        emptyBox.append(resetBtn);
       }
       grid.append(emptyBox);
       if (pager) pager.replaceChildren();
@@ -1364,9 +1410,11 @@
           void api.copy(local.exitIp).then(() => message(`已复制出口 IP：${local.exitIp}`)).catch(() => {});
         };
         exitValWrap.append(ipBtn);
-        if (Number(item.sameExitIpCount) > 1) {
-          const sameIpChip = element('span', `同IP最优 1/${item.sameExitIpCount}`, 'an-sameip-pill');
-          sameIpChip.dataset.tip = `本机实测共 ${item.sameExitIpCount} 个可用节点共用此出口 IP，已保留延迟最低最优节点`;
+        const total = Number(item.sameExitIpCount);
+        if (total > 1) {
+          const kept = Number(item.sameExitIpKeptCount) || 1;
+          const sameIpChip = element('span', `同出口保留 ${kept}/${total}`, 'an-sameip-pill');
+          sameIpChip.dataset.tip = `此出口 IP 共有 ${total} 个本机实测可用节点，已保留 ${kept} 个不同入口`;
           exitValWrap.append(sameIpChip);
         }
       } else if (local?.outcome === 'pass' && !local?.exitIp) {
@@ -2873,6 +2921,7 @@
       q: '',
       preliminaryDedup: true,
       exitIpDedup: false,
+      exitIpKeep: '1',
       statusFilter: 'all',
       sort: 'delay_asc'
     };

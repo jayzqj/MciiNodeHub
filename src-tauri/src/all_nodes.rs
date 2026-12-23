@@ -1,8 +1,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{watch, Mutex, Semaphore};
-use url::Url;
+use url::{Host, Url};
 
 use crate::api::{
     api_json, api_request_checked, default_origin_url, is_default_origin, is_drive_or_fs_root,
@@ -68,7 +69,7 @@ impl From<&TestResult> for StoredTestResult {
             id: value.id.clone(),
             outcome: value.outcome.clone(),
             delay: value.delay,
-            exit_ip: value.exit_ip.as_deref().and_then(canonicalize_ip),
+            exit_ip: value.exit_ip.as_deref().and_then(canonical_exit_ip),
             exit_country: value
                 .exit_country
                 .as_deref()
@@ -178,6 +179,14 @@ pub struct IndexedRow {
     pub catalog_quality: Option<StoredIpQuality>,
 }
 
+impl IndexedRow {
+    fn effective_country<'a>(&'a self, local: Option<&'a StoredTestResult>) -> Option<&'a str> {
+        local
+            .and_then(|r| r.exit_country.as_deref())
+            .or(self.catalog_country.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AllNodesIndex {
     pub origin_hash: String,
@@ -201,6 +210,7 @@ pub struct AllNodesQuery {
     pub q: String,
     pub preliminary_dedup: Option<bool>,
     pub exit_ip_dedup: bool,
+    pub exit_ip_keep: String,
     pub status_filter: String,
     pub sort: String,
     pub page: usize,
@@ -210,6 +220,15 @@ pub struct AllNodesQuery {
 impl AllNodesQuery {
     fn normalized_preliminary(&self) -> bool {
         self.preliminary_dedup.unwrap_or(true)
+    }
+
+    fn normalized_exit_ip_keep(&self) -> usize {
+        match self.exit_ip_keep.as_str() {
+            "2" => 2,
+            "3" => 3,
+            "all" => usize::MAX,
+            _ => 1,
+        }
     }
 
     fn normalized_status_filter(&self) -> &str {
@@ -278,6 +297,7 @@ pub struct AllNodeItem {
     pub catalog_quality: Option<StoredIpQuality>,
     pub duplicate_source_count: usize,
     pub same_exit_ip_count: usize,
+    pub same_exit_ip_kept_count: usize,
     pub local: Option<LocalTestView>,
 }
 
@@ -772,7 +792,7 @@ impl AllNodesManager {
                 if entry.id.is_empty() || !matches!(entry.outcome.as_str(), "pass" | "fail" | "timeout") {
                     continue;
                 }
-                entry.exit_ip = entry.exit_ip.as_deref().and_then(canonicalize_ip);
+                entry.exit_ip = entry.exit_ip.as_deref().and_then(canonical_exit_ip);
                 entry.exit_country = entry
                     .exit_country
                     .as_deref()
@@ -1990,6 +2010,105 @@ struct WorkingCandidate {
     row_idx: usize,
     duplicate_source_count: usize,
     same_exit_ip_count: usize,
+    same_exit_ip_kept_count: usize,
+}
+
+fn unbracket_ipv6(raw: &str) -> &str {
+    let raw = raw.trim();
+    raw.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .filter(|inner| inner.contains(':') && inner.trim() == *inner)
+        .unwrap_or(raw)
+}
+
+fn canonical_exit_ip(raw: &str) -> Option<String> {
+    canonicalize_ip(unbracket_ipv6(raw))
+}
+
+#[derive(Default)]
+struct PublicSuffixRules {
+    exact: HashSet<&'static str>,
+    wildcard: HashSet<&'static str>,
+    exceptions: HashSet<&'static str>,
+}
+
+fn registrable_domain(host: &str) -> Option<&str> {
+    static RULES: LazyLock<PublicSuffixRules> = LazyLock::new(|| {
+        let mut rules = PublicSuffixRules::default();
+        for rule in include_str!("public_suffix_list.dat").lines().map(str::trim) {
+            if rule.is_empty() || rule.starts_with("//") {
+                continue;
+            }
+            if let Some(suffix) = rule.strip_prefix("*.") {
+                rules.wildcard.insert(suffix);
+            } else if let Some(exception) = rule.strip_prefix('!') {
+                rules.exceptions.insert(exception);
+            } else {
+                rules.exact.insert(rule);
+            }
+        }
+        rules
+    });
+
+    // Walk longest suffix first. The previous name has one extra label (eTLD+1).
+    let mut suffix = host;
+    let mut previous = None;
+    while let Some((_, parent)) = suffix.split_once('.') {
+        if RULES.exceptions.contains(suffix) {
+            return Some(suffix);
+        }
+        if RULES.exact.contains(suffix) || RULES.wildcard.contains(parent) {
+            return previous;
+        }
+        previous = Some(suffix);
+        suffix = parent;
+    }
+    previous // Implicit single-label wildcard.
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum EntryNetwork {
+    Ipv4([u8; 3]),
+    Ipv6([u16; 3]),
+    Domain(String),
+}
+
+fn entry_network(server: &str) -> Option<EntryNetwork> {
+    let server = unbracket_ipv6(server);
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        return Some(match ip.to_canonical() {
+            IpAddr::V4(addr) => {
+                let [a, b, c, _] = addr.octets();
+                EntryNetwork::Ipv4([a, b, c])
+            }
+            IpAddr::V6(addr) => {
+                let [a, b, c, ..] = addr.segments();
+                EntryNetwork::Ipv6([a, b, c])
+            }
+        });
+    }
+
+    // Parse a bare DNS host with IDNA, excluding URL escapes and malformed labels.
+    if server.contains('%') {
+        return None;
+    }
+    let Host::Domain(domain) = Host::parse(server).ok()? else {
+        return None;
+    };
+    let host = domain.strip_suffix('.').unwrap_or(&domain);
+    let invalid_label = |label: &str| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if host.len() > 253 || host.split('.').any(invalid_label) {
+        return None;
+    }
+    // A single-label host or a public suffix can still be an exact endpoint.
+    let domain = registrable_domain(host).unwrap_or(host);
+    Some(EntryNetwork::Domain(domain.to_owned()))
 }
 
 fn compute_filtered_deduped<'a>(
@@ -2011,6 +2130,9 @@ fn compute_filtered_deduped<'a>(
         .map(|c| c.trim().to_ascii_uppercase())
         .filter(|c| c.len() == 2)
         .collect();
+    let matches_country = |country: Option<&str>| {
+        country_set.is_empty() || country.is_some_and(|c| country_set.contains(c))
+    };
 
     let mut protocol_set: HashSet<String> = HashSet::new();
     let mut country_counts: HashMap<String, usize> = HashMap::new();
@@ -2044,23 +2166,11 @@ fn compute_filtered_deduped<'a>(
                 continue;
             }
         }
-        let effective_country = local
-            .and_then(|r| r.exit_country.as_deref())
-            .or(row.catalog_country.as_deref());
-        if !protocol_filter.is_empty() && row.protocol != protocol_filter {
-            if let Some(c) = effective_country {
-                if country_set.is_empty() || country_set.contains(c) {
-                    protocol_set.insert(row.protocol.clone());
-                }
-            } else if country_set.is_empty() {
-                protocol_set.insert(row.protocol.clone());
-            }
-            continue;
-        }
-        if country_set.is_empty()
-            || effective_country.is_some_and(|c| country_set.contains(c))
-        {
+        if matches_country(row.effective_country(local)) {
             protocol_set.insert(row.protocol.clone());
+        }
+        if !protocol_filter.is_empty() && row.protocol != protocol_filter {
+            continue;
         }
         base_matches.push(idx);
     }
@@ -2106,6 +2216,7 @@ fn compute_filtered_deduped<'a>(
                 row_idx,
                 duplicate_source_count: count,
                 same_exit_ip_count: 1,
+                same_exit_ip_kept_count: 1,
             })
             .collect();
         preliminary_dedup_removed = before_len.saturating_sub(after_prelim.len());
@@ -2116,6 +2227,7 @@ fn compute_filtered_deduped<'a>(
                 row_idx,
                 duplicate_source_count: 1,
                 same_exit_ip_count: 1,
+                same_exit_ip_kept_count: 1,
             })
             .collect();
         preliminary_dedup_removed = 0;
@@ -2123,8 +2235,9 @@ fn compute_filtered_deduped<'a>(
 
     // Exit IP dedup (Decision 2A: keep untested, failed, and pass-without-exitIp rows!)
     let mut deduped_all: Vec<WorkingCandidate> = Vec::with_capacity(after_prelim.len());
-    let mut total_exit_ip_removed = 0usize;
+    let mut exit_ip_dedup_removed = 0usize;
     if query.exit_ip_dedup {
+        let limit = query.normalized_exit_ip_keep();
         let mut by_ip: HashMap<String, Vec<WorkingCandidate>> = HashMap::new();
         for cand in after_prelim {
             let row = &index.rows[cand.row_idx];
@@ -2132,7 +2245,7 @@ fn compute_filtered_deduped<'a>(
                 .get(&row.node_id)
                 .filter(|r| r.outcome == "pass")
                 .and_then(|r| r.exit_ip.as_deref())
-                .and_then(canonicalize_ip);
+                .and_then(canonical_exit_ip);
             if let Some(ip) = maybe_ip {
                 by_ip.entry(ip).or_default().push(cand);
             } else {
@@ -2183,11 +2296,28 @@ fn compute_filtered_deduped<'a>(
                     );
                     ka.cmp(&kb)
                 });
-                total_exit_ip_removed += group_len - 1;
+                let mut seen = HashSet::new();
+                let mut kept = 0;
+                group.retain(|cand| {
+                    let row = &index.rows[cand.row_idx];
+                    // Unknown entries cannot safely be merged. The default limit needs no parsing.
+                    let keep = kept < limit
+                        && (limit == 1
+                            || entry_network(&row.server)
+                                .is_none_or(|entry| seen.insert((entry, row.protocol.as_str()))));
+                    if keep {
+                        kept += 1;
+                    } else if matches_country(row.effective_country(results.get(&row.node_id))) {
+                        exit_ip_dedup_removed += 1;
+                    }
+                    keep
+                });
+                for cand in &mut group {
+                    cand.same_exit_ip_count = group_len;
+                    cand.same_exit_ip_kept_count = kept;
+                }
             }
-            let mut winner = group.into_iter().next().unwrap();
-            winner.same_exit_ip_count = group_len;
-            deduped_all.push(winner);
+            deduped_all.extend(group);
         }
     } else {
         deduped_all = after_prelim;
@@ -2196,41 +2326,25 @@ fn compute_filtered_deduped<'a>(
     // Count countries AFTER dedup so picker numbers match actual deduplicated counts, then apply country_set filter
     let mut pool: Vec<WorkingCandidate> = Vec::with_capacity(deduped_all.len());
     let mut all_exit_ips: HashSet<String> = HashSet::new();
-    let mut filtered_exit_ip_removed = 0usize;
     for cand in deduped_all {
         let row = &index.rows[cand.row_idx];
         let local = results.get(&row.node_id);
-        let effective_country = local
-            .and_then(|r| r.exit_country.as_deref())
-            .or(row.catalog_country.as_deref());
+        let effective_country = row.effective_country(local);
         if let Some(c) = effective_country {
             *country_counts.entry(c.to_string()).or_insert(0) += 1;
         }
-        if !country_set.is_empty() {
-            let Some(c) = effective_country else {
-                continue;
-            };
-            if !country_set.contains(c) {
-                continue;
-            }
+        if !matches_country(effective_country) {
+            continue;
         }
         if let Some(loc) = local {
             if loc.outcome == "pass" {
-                if let Some(ip) = loc.exit_ip.as_deref().and_then(canonicalize_ip) {
+                if let Some(ip) = loc.exit_ip.as_deref().and_then(canonical_exit_ip) {
                     all_exit_ips.insert(ip);
                 }
             }
         }
-        if query.exit_ip_dedup && cand.same_exit_ip_count > 1 {
-            filtered_exit_ip_removed += cand.same_exit_ip_count - 1;
-        }
         pool.push(cand);
     }
-    let exit_ip_dedup_removed = if country_set.is_empty() {
-        total_exit_ip_removed
-    } else {
-        filtered_exit_ip_removed
-    };
 
     // 4-item stats BEFORE 4-state statusFilter
     let mut available_count = 0usize;
@@ -2433,6 +2547,7 @@ pub fn execute_query(
                 catalog_quality: row.catalog_quality.clone(),
                 duplicate_source_count: cand.duplicate_source_count,
                 same_exit_ip_count: cand.same_exit_ip_count,
+                same_exit_ip_kept_count: cand.same_exit_ip_kept_count,
                 local,
             })
         })
@@ -3815,10 +3930,137 @@ mod tests {
         assert_eq!(resp.stats.total_count, 4); // n1 (wins IP), n3 (untested), n4 (fail), n5 (no exitIp)
         let n1 = resp.items.iter().find(|it| it.node_id == "n1").unwrap();
         assert_eq!(n1.same_exit_ip_count, 2);
+        assert_eq!(n1.same_exit_ip_kept_count, 1);
         assert!(resp.items.iter().all(|it| it.node_id != "n2"));
         assert!(resp.items.iter().any(|it| it.node_id == "n3"));
         assert!(resp.items.iter().any(|it| it.node_id == "n4"));
         assert!(resp.items.iter().any(|it| it.node_id == "n5"));
+    }
+
+    #[test]
+    fn entry_network_uses_ip_prefixes_and_registrable_domains() {
+        let v4 = entry_network("192.0.2.1");
+        assert_eq!(v4, Some(EntryNetwork::Ipv4([192, 0, 2])));
+        assert_eq!(v4, entry_network("[::ffff:192.0.2.254]"));
+        let v6 = entry_network("[2001:DB8:1:ffff::1]");
+        assert_eq!(v6, Some(EntryNetwork::Ipv6([0x2001, 0xdb8, 1])));
+        assert_eq!(v6, entry_network("2001:db8:1::2"));
+        assert_ne!(v6, entry_network("2001:db8:2::1"));
+        for (host, domain) in [
+            ("Edge.Example.CO.UK.", "example.co.uk"),
+            ("a.bücher.example", "xn--bcher-kva.example"),
+            ("a.example.公司.cn", "example.xn--55qx5d.cn"),
+            ("a.example.github.io", "example.github.io"),
+            ("GitHub.IO", "github.io"),
+            ("Intranet.", "intranet"),
+            ("a.example.test.ck", "example.test.ck"),
+            ("a.www.ck", "www.ck"),
+        ] {
+            assert_eq!(entry_network(host), Some(EntryNetwork::Domain(domain.into())));
+        }
+        for host in ["", "a..example.com", "bad host", "[example.com]", "999.0.0.1"] {
+            assert_eq!(entry_network(host), None);
+        }
+    }
+
+    fn same_exit_fixture() -> (AllNodesIndex, HashMap<String, StoredTestResult>) {
+        let mut index = build_test_index();
+        let mut results = build_test_results();
+        index.sources.get_mut("s1").unwrap().is_full = false;
+        // n1 and n2 share a domain and protocol. n4 uses that domain with VMess.
+        results.get_mut("n2").unwrap().exit_country = Some("US".into());
+        for (key, server, delay) in [
+            ("s3:n3", "192.0.2.1", 130),
+            ("s3:n4", "n4.example.com", 140),
+            ("s1:n5", "[2001:db8::1]", 150),
+        ] {
+            let row = &mut index.rows[index.row_index[key]];
+            row.server = server.into();
+            row.server_lower = server.into();
+            let config = Arc::make_mut(index.node_configs.get_mut(&row.node_id).unwrap());
+            config["server"] = json!(server);
+            results.insert(
+                row.node_id.clone(),
+                StoredTestResult {
+                    id: row.node_id.clone(),
+                    delay: Some(delay),
+                    exit_country: None,
+                    ..results["n1"].clone()
+                },
+            );
+        }
+        (index, results)
+    }
+
+    #[test]
+    fn exit_ip_keep_selects_the_same_distinct_routes_for_list_pick_and_test() {
+        let (index, results) = same_exit_fixture();
+        let expected = ["n1", "n3", "n4", "n5"];
+        for (keep, count) in [("1", 1), ("2", 2), ("3", 3), ("all", 4), ("4", 1)] {
+            let q = serde_json::from_value(json!({
+                "exitIpDedup": true, "exitIpKeep": keep
+            })).unwrap();
+            let resp = execute_query(&index, &results, &q, true, false);
+            let ids: Vec<_> = resp.items.iter().map(|r| r.node_id.as_str()).collect();
+            assert_eq!(ids, expected[..count], "keep={keep}");
+            assert_eq!(resp.stats.preliminary_dedup_removed, 1);
+            assert_eq!(resp.stats.exit_ip_dedup_removed, 5 - count);
+            assert_eq!(resp.stats.unique_exit_ips_count, 1);
+            assert!(resp.items.iter().all(|r| {
+                r.same_exit_ip_count == 5 && r.same_exit_ip_kept_count == count
+            }));
+            assert_eq!(json!(resp.items[0])["sameExitIpKeptCount"], count);
+
+            let picked = pick_available_rows(&index, &results, Some(&q), "filtered_all", None);
+            let keys: Vec<_> = resp.items.iter().map(|r| r.row_key.as_str()).collect();
+            assert_eq!(picked.row_keys, keys);
+            let resolved = resolve_rows_from_index(&index, &results, &picked.row_keys);
+            assert_eq!(resolved.total_nodes, count);
+            let targets = select_unique_node_ids_for_test(&index, &results, Some(&q), "filtered_all", None);
+            assert_eq!(targets, ids);
+        }
+    }
+
+    #[test]
+    fn exit_ip_keep_all_ignores_ports_and_sources_but_keeps_unknown_entries() {
+        let (mut index, mut results) = same_exit_fixture();
+        index.rows[index.row_index["s2:n2"]].port = 8443;
+        results.get_mut("n2").unwrap().exit_ip = Some("[::ffff:203.0.113.10]".into());
+        results.get_mut("n4").unwrap().exit_ip = Some("invalid".into());
+        for key in ["s3:n3", "s1:n5"] {
+            index.rows[index.row_index[key]].server.clear();
+        }
+        let q = AllNodesQuery {
+            preliminary_dedup: Some(false),
+            exit_ip_dedup: true,
+            exit_ip_keep: "all".into(),
+            ..Default::default()
+        };
+        let resp = execute_query(&index, &results, &q, true, false);
+        assert_eq!(resp.stats.exit_ip_dedup_removed, 2);
+        assert_eq!(resp.stats.unique_exit_ips_count, 1);
+        assert_eq!(resp.items.len(), 4);
+        let first = &resp.items[0];
+        assert_eq!(first.row_key, "s2:n1");
+        assert_eq!((first.same_exit_ip_count, first.same_exit_ip_kept_count), (5, 3));
+    }
+
+    #[test]
+    fn exit_ip_removals_count_the_country_of_each_discarded_row() {
+        let (index, results) = same_exit_fixture();
+        for (country, visible, removed) in [("JP", 2, 0), ("US", 1, 1), ("SG", 0, 1)] {
+            let q = AllNodesQuery {
+                countries: vec![country.into()],
+                exit_ip_dedup: true,
+                exit_ip_keep: "3".into(),
+                ..Default::default()
+            };
+            let resp = execute_query(&index, &results, &q, true, false);
+            assert_eq!(resp.stats.total_count, visible);
+            assert_eq!(resp.stats.exit_ip_dedup_removed, removed);
+            assert_eq!(resp.countries.iter().map(|c| c.count).sum::<usize>(), 3);
+            assert!(resp.items.iter().all(|r| r.same_exit_ip_kept_count == 3));
+        }
     }
 
     #[test]
